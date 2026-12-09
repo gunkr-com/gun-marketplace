@@ -35,7 +35,7 @@ const S = {
     waitingUsage: "Waiting for usage",
     // detail
     title: "Subscription usage",
-    updated: (c, a, m) => `Updated ${c} (${a}) · network check every ${m} min`,
+    updated: (c, a, m, cm) => `Updated ${c} (${a}) · network check every ${m} min` + (cm && cm !== m ? ` (Claude every ${cm} min)` : ""),
     notCollected: "Not collected yet",
     refresh: "Refresh",
     refreshing: "Refreshing…",
@@ -87,7 +87,7 @@ const S = {
     loading: "사용량 불러오는 중…",
     waitingUsage: "사용량 대기",
     title: "구독 사용량",
-    updated: (c, a, m) => `업데이트 ${c} (${a}) · 네트워크 조회 ${m}분 간격`,
+    updated: (c, a, m, cm) => `업데이트 ${c} (${a}) · 네트워크 조회 ${m}분 간격` + (cm && cm !== m ? ` (Claude ${cm}분)` : ""),
     notCollected: "아직 수집 전",
     refresh: "새로고침",
     refreshing: "조회 중…",

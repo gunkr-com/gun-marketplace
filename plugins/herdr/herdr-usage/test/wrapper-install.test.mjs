@@ -172,5 +172,5 @@ test("collector: concurrent runs both return a real snapshot (no busy placeholde
     let out = ""; c.stdout.on("data", (d) => (out += d)); c.on("close", () => res(JSON.parse(out)));
   });
   const snaps = await Promise.all([runOne(), runOne(), runOne()]);
-  for (const s of snaps) { assert.equal(s.busy, undefined); assert.ok(s.sources.claude); }
+  for (const s of snaps) { assert.equal(s.busy, undefined); assert.ok(s.sources.claude); assert.equal(s.poll_s, 300); assert.equal(s.source_poll_s.claude, 900); }
 });

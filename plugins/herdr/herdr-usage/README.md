@@ -14,7 +14,7 @@ Subscription usage for Codex, Claude Code, Antigravity (agy) and Ollama Cloud in
 
 The status bar keeps everything Herdr's own `workspace-status` shows (machine, branch, agents count, "needs you", the palette hint) and adds how much of each usage window is left, on the right. Click it, or run `herdr-app do gun-usage-bar.open`, for a popup with every window: remaining and used percent, the reset time, when the value was observed, and a manual refresh (`r`). The interface is in English or Korean; see [Language](#language).
 
-With the usage bar open, quota refreshes automatically every 5 minutes, including Antigravity on macOS, Linux and Windows; no conversation is needed.
+With the usage bar open, quota refreshes automatically every 5 minutes (Claude Code every 15 minutes), including Antigravity on macOS, Linux and Windows; no conversation is needed.
 
 There is no daemon, no launchd job, no model call and no new API key. It needs no npm packages.
 
@@ -120,7 +120,7 @@ Rules it keeps:
 
 - A missing window is unknown, never 0% or 100%. A window whose reset time has passed shows `Reset · awaiting data` (Korean: `리셋됨 · 새 값 대기`) instead of the old value.
 - A statusline re-run that repeats the same values does not make old data look fresh. Sessions on the same account merge so an idle older session cannot pull usage backwards.
-- A failed poll keeps the last good values with their original time. Network sources are read at most every 5 minutes; a manual refresh at most once a minute; a 429 `Retry-After` is honored.
+- A failed poll keeps the last good values with their original time. Network sources are read automatically every 5 minutes, Claude Code every 15 minutes (HTTP 429 was observed while running on a 5-minute cadence); a manual refresh reads at once, at most once a minute, and restarts the automatic clock; a 429 `Retry-After` is honored by both.
 - The context row shows only for the focused terminal running Claude Code or agy. Codex context is not shown.
 - Captures are whitelisted: no transcript paths, prompt ids, emails, titles, token or cost counts, account ids or auth headers. Only the folder name of the working directory is kept and session ids are hashed.
 
@@ -148,7 +148,7 @@ You can always switch back to Herdr's layout with `ctrl-shift-l` or `herdr-app d
 node --test test/*.test.mjs
 ```
 
-On macOS/Linux, run the command above. On Windows run `node --test test/parse.test.mjs test/windows.test.mjs test/claude.test.mjs test/agy.test.mjs test/account-source.test.mjs test/i18n.test.mjs`. CI runs the synthetic parser, display-language and native-wrapper tests on Windows; the additional isolated installer integration test runs when `herdr-app` is installed. Tests use temporary settings, not real credentials or network. The Unix shell-based setup suites remain on macOS/Linux.
+On macOS/Linux, run the command above. On Windows run `node --test test/parse.test.mjs test/windows.test.mjs test/claude.test.mjs test/agy.test.mjs test/account-source.test.mjs test/i18n.test.mjs test/poll-interval.test.mjs`. CI runs the synthetic parser, display-language, poll-cadence and native-wrapper tests on Windows; the additional isolated installer integration test runs when `herdr-app` is installed. Tests use temporary settings, not real credentials or network. The Unix shell-based setup suites remain on macOS/Linux.
 
 ### License
 
@@ -242,7 +242,7 @@ Windows 설치기는 기본 native/npm Codex 설치의 `codex.exe`를 찾습니�
 - Ollama Cloud: 기기 키 `~/.ollama/id_ed25519`로 서명하거나 `OLLAMA_API_KEY`를 Bearer로 보낸 `GET ollama.com/api/balance`
 - Ollama 로컬: HTTP만 사용(`127.0.0.1:11434`). `ollama` CLI는 실행하지 않습니다.
 
-없는 값은 0%나 100%가 아니라 알 수 없음으로, 리셋 시각이 지난 값은 `리셋됨 · 새 값 대기`(영어: `Reset · awaiting data`)로 표시합니다. 조회가 실패하면 마지막 정상값과 원래 시각을 유지합니다. 네트워크 조회는 5분에 한 번, 수동 새로고침은 1분에 한 번까지이며 429 `Retry-After`를 따릅니다. 수집값은 허용 목록만 남기므로 기록 경로, 프롬프트 ID, 이메일, 제목, 토큰·비용, 계정 ID, 인증 헤더가 없습니다. 작업 폴더는 이름만, 세션 ID는 해시로 남깁니다.
+없는 값은 0%나 100%가 아니라 알 수 없음으로, 리셋 시각이 지난 값은 `리셋됨 · 새 값 대기`(영어: `Reset · awaiting data`)로 표시합니다. 조회가 실패하면 마지막 정상값과 원래 시각을 유지합니다. 네트워크 자동 조회는 5분, Claude Code는 15분 간격입니다(5분 간격으로 실행하는 동안 HTTP 429가 관찰됨). 수동 새로고침은 바로 조회하되 1분에 한 번까지이고 자동 조회 간격을 다시 시작하며, 자동·수동 모두 429 `Retry-After`를 따릅니다. 수집값은 허용 목록만 남기므로 기록 경로, 프롬프트 ID, 이메일, 제목, 토큰·비용, 계정 ID, 인증 헤더가 없습니다. 작업 폴더는 이름만, 세션 ID는 해시로 남깁니다.
 
 ### 제거
 
