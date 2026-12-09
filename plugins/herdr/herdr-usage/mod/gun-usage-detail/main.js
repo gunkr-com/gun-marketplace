@@ -142,7 +142,7 @@ export default class GunUsageDetail extends View {
       .child(h_flex().gap(10).items_center()
         .child(v_flex().flex_1().gap(2)
           .child(div().text_size(16).font_semibold().child(L.title))
-          .child(div().text_size(11).text_color(t.dim).child(snap ? L.updated(clock(snap.generated_at), ago(snap.generated_at, n), Math.round((snap.poll_s ?? 300) / 60)) : L.notCollected)))
+          .child(div().text_size(11).text_color(t.dim).child(snap ? L.updated(clock(snap.generated_at), ago(snap.generated_at, n), Math.round((snap.poll_s ?? 300) / 60), snap.source_poll_s?.claude ? Math.round(snap.source_poll_s.claude / 60) : null) : L.notCollected)))
         .when(Boolean(this.note), (el) => el.child(div().text_size(11).text_color(t.blocked).child(this.note)))
         .child(button).child(close))
       .child(v_flex().id("scroll").flex_1().min_h(0).gap(10).overflow_y_scrollbar()

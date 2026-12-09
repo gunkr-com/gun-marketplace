@@ -14,7 +14,7 @@ Nothing installs on its own: run the installer when the person asks to install o
 - Copies a collector to `<Herdr home>/usage` and two mods, `gun-usage-bar` and `gun-usage-detail`, to `<Herdr home>/mods`. The Herdr home is `$HERDR_APP_HOME`, or `~/.config/herdr-app`.
 - In Claude Code's `settings.json` (under `$CLAUDE_CONFIG_DIR`, or `~/.claude`) and Antigravity's `~/.gemini/antigravity-cli/settings.json`, it changes only the `statusLine` key. The existing statusline command still runs with the same output; the wrapper also saves its rate-limit fields. A CLI whose config folder does not exist is skipped.
 - Adds a `gun-usage` layout (Herdr's main layout with this status bar) and shows it. Spaces, tabs and panes stay as they are. `--no-activate` adds it without showing it.
-- The mods run programs: the collector asks `codex app-server` for rate limits and calls `ollama.com/api/balance` with the local Ollama key, at most every 5 minutes. No model is called.
+- The mods run programs: the collector asks `codex app-server` for rate limits and calls `ollama.com/api/balance` with the local Ollama key, at most every 5 minutes, and reads Claude Code's account usage with its existing sign-in every 15 minutes. No model is called.
 
 ## Install or update
 

@@ -1,5 +1,5 @@
-// Build the normalized snapshot. Account usage sources are polled
-// at most every POLL_S; statusline captures and local Ollama are read every run.
+// Build the normalized snapshot. Account usage sources are polled automatically
+// every POLL_S (Claude: CLAUDE_POLL_S); statusline captures and local Ollama are read every run.
 // A failed poll keeps the last good groups and their original observed_at.
 import fs from "node:fs";
 import os from "node:os";
@@ -15,7 +15,23 @@ import { msg, koText } from "./messages.mjs";
 import { snapshotPath, collectorStatePath, writeAtomic, readJson, nowS, withLock, installInfo } from "./util.mjs";
 
 export const POLL_S = 300;
-const MIN_FORCED_S = 60; // even a manual refresh waits this long between network reads
+// Claude's OAuth usage endpoint is read less often; HTTP 429 was observed on a 5-minute cadence.
+export const CLAUDE_POLL_S = 900;
+export const MIN_FORCED_S = 60; // even a manual refresh waits this long between network reads
+const SOURCE_POLL_S = { claude: CLAUDE_POLL_S };
+/** Automatic poll interval for one network source. */
+export const pollInterval = (name) => SOURCE_POLL_S[name] ?? POLL_S;
+
+/**
+ * Whether a network source should be read now. `due` waits the source's automatic
+ * interval, `refresh` (manual) only MIN_FORCED_S; both honor retry_until. Every
+ * attempt sets fetched_at, so a manual read also restarts the automatic clock.
+ */
+export function isDue(name, src, mode, now) {
+  if (src?.retry_until && src.retry_until > now) return false;
+  const age = now - (src?.fetched_at ?? 0);
+  return mode === "refresh" ? age >= MIN_FORCED_S : mode === "due" ? age >= pollInterval(name) : false;
+}
 const STALE = { codex: 900, claude: 1800, agy: 1800, ollama: 900 };
 
 // Settings files: an explicit override, else the file the installer recorded
@@ -136,12 +152,7 @@ export function accountSource(name, st, captures, installed, now = nowS()) {
 export async function buildSnapshot({ mode = "due" } = {}) {
   const now = nowS();
   const st = readJson(collectorStatePath(), {}) ?? {};
-  const due = (name) => {
-    const s = st[name];
-    if (s?.retry_until && s.retry_until > now) return false;
-    const age = now - (s?.fetched_at ?? 0);
-    return mode === "refresh" ? age >= MIN_FORCED_S : mode === "due" ? age >= POLL_S : false;
-  };
+  const due = (name) => isDue(name, st[name], mode, now);
   const jobs = [];
   if (due("codex")) jobs.push(collectCodex().then((r) => { st.codex = applyPoll(st.codex, r, nowS()); }));
   if (due("claude")) jobs.push(collectClaude({ settingsPath: claudeSettingsPath() }).then((r) => { st.claude = applyPoll(st.claude, r, nowS()); }));
@@ -157,6 +168,7 @@ export async function buildSnapshot({ mode = "due" } = {}) {
     schema: 1,
     generated_at: nowS(),
     poll_s: POLL_S,
+    source_poll_s: { codex: pollInterval("codex"), claude: pollInterval("claude"), agy: pollInterval("agy"), ollama: pollInterval("ollama") },
     sources: {
       codex: networkSource("codex", st, now),
       claude: accountSource("claude", st, cc, wrapperInstalled(claudeSettingsPath()), now),
