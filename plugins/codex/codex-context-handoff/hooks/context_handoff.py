@@ -2051,9 +2051,11 @@ WORKER_CLEANUP_RULE = (
     "removed) or kept. Do not end a working worker in this cleanup, and never use hc kill, hc rm, kill or any other tool in "
     "place of the helper. If a close is refused, run `workers` once more and retry once; if it is refused again, "
     "keep the worker with the refusal as the reason and mention it in your answer. A screen-only snapshot (scope "
-    "screen, partial history) is enough to keep or reuse a worker; a close needs the helper's own complete read. If "
-    "a worker still has no saved evidence after a second `workers`, leave it undecided and report that instead of "
-    "forcing the review."
+    "screen, partial history) is enough to keep or reuse a worker; a close needs the helper's own complete read. "
+    "For a done or idle Antigravity worker whose scrollback is unavailable, pass the absolute path to its saved "
+    "result in --result so the helper can preserve a complete current screen and verify the result file before "
+    "closing. If a worker still has no saved evidence after a second `workers`, leave it undecided and report that "
+    "instead of forcing the review."
 )
 WORKER_CLEANUP_SUMMARY = (
     "keep active workers and any worker with a concrete retention reason, even a done or idle one with no next "
@@ -3888,6 +3890,26 @@ def workers_inspect(ctx):
     }
 
 
+def antigravity_close_identity(address, entry):
+    """Get fields omitted from Herdr's compact list before relying on a screen-only read."""
+    try:
+        detail = hc("get", address)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        raise Refusal(f"{address}'s Antigravity process could not be verified ({type(error).__name__})") from None
+    if not isinstance(detail, dict):
+        raise Refusal(f"{address}'s Antigravity process could not be verified (unexpected hc get output)")
+    foreground = detail.get("foreground") if isinstance(detail.get("foreground"), dict) else {}
+    status = detail.get("status") if isinstance(detail.get("status"), dict) else {}
+    if (detail.get("state") != "live" or detail.get("keep") or status.get("app") != "antigravity"
+            or status.get("state") not in {"done", "idle"} or not foreground.get("pid")
+            or detail.get("created_ms") is None
+            or any(detail.get(key) != entry.get(key) for key in ("address", "parent", "turn"))
+            or status_word(detail) != status_word(entry)):
+        raise Refusal(f"{address}'s Antigravity process is pinned, changed, or not confirmed idle")
+    return (detail["created_ms"], detail.get("pid"), foreground["pid"], foreground.get("name"),
+            detail.get("status_ms"), detail.get("turn"))
+
+
 def workers_decide(ctx, address, decision, reason, result_location, cancel_working):
     state, terminal = ctx["state"], ctx["terminal"]
     if decision not in {"keep", "reuse", "close"}:
@@ -3915,9 +3937,12 @@ def workers_decide(ctx, address, decision, reason, result_location, cancel_worki
                   "chat": ctx["session"], "state_now": now, "status_now": status_word(entry) if entry else None}
         if result_location and Path(result_location).is_file():
             try:
-                record["result_sha256"] = hashlib.sha256(Path(result_location).read_bytes()).hexdigest()
+                result_bytes = Path(result_location).read_bytes()
+                record["result_sha256"] = hashlib.sha256(result_bytes).hexdigest()
             except OSError:
-                pass
+                result_bytes = b""
+        else:
+            result_bytes = b""
         if decision != "close":
             record["outcome"] = "recorded" if now in {"live", "finished"} else "not-actionable"
         elif now in {"gone", "stale"}:
@@ -3932,8 +3957,11 @@ def workers_decide(ctx, address, decision, reason, result_location, cancel_worki
             closable(worker, entry, terminals, address)
             if not any(snapshot_has(state, address)):
                 raise Refusal(f"run `codex context-handoff workers` first so {address}'s result is captured")
+            screen_fallback = (entry.get("agent") == "antigravity" and status in {"done", "idle"}
+                               and Path(result_location).is_absolute() and bool(result_bytes.strip()))
+            identity = antigravity_close_identity(address, entry) if screen_fallback else None
             try:
-                record["evidence"] = capture_evidence(state, address, "before-close", strict=True)
+                record["evidence"] = capture_evidence(state, address, "before-close", strict=not screen_fallback)
             except (OSError, ValueError, subprocess.SubprocessError) as error:
                 raise Refusal(f"{address}'s screen could not be saved ({type(error).__name__}), so it was not closed") from None
             if not record["evidence"]["complete"]:
@@ -3951,6 +3979,8 @@ def workers_decide(ctx, address, decision, reason, result_location, cancel_worki
                 raise Refusal(f"{address} changed from {record['status_now']} to {status_word(entry)} while its screen "
                               "was saved; run `workers` again")
             closable(worker, entry, terminals, address)
+            if identity is not None and antigravity_close_identity(address, entry) != identity:
+                raise Refusal(f"{address}'s Antigravity process changed during evidence capture")
             killed = hc("kill", address)
             try:
                 after = hc_list(timeout=8).get(address)

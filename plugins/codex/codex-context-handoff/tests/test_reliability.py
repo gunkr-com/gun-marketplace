@@ -1553,6 +1553,82 @@ class CoreReviewWorkerTests(WorkerReviewTests):
         self.assertNotIn("kill", calls)
         self.assertEqual(self.killed, [])
 
+    def test_done_antigravity_with_unreadable_scrollback_needs_a_result_and_stable_process(self):
+        self.herdr["t2"]["agent"] = "antigravity"
+        self.capture()
+        self.call(handoff.workers_inspect)
+        result = self.root / "review.md"
+        result.write_text("Completed review.")
+        detail = dict(self.herdr["t2"], foreground={"name": "agy", "pid": 20},
+                      status={"app": "antigravity", "state": "done"})
+        gets = []
+
+        def screen_only(*args, timeout=8):
+            if args[0] == "get":
+                gets.append(args[-1])
+                return detail
+            if args[0] == "read":
+                return {"complete": args[3] == "0", "text": "Completed review."}
+            return self.fake_hc(*args, timeout=timeout)
+
+        with patch.object(handoff, "hc", side_effect=screen_only):
+            with self.assertRaisesRegex(handoff.Refusal, "incomplete read"):
+                handoff.workers_decide(self.ctx, "t2", "close", "finished", "note section", False)
+            detail["keep"] = True
+            with self.assertRaisesRegex(handoff.Refusal, "pinned"):
+                handoff.workers_decide(self.ctx, "t2", "close", "finished", str(result), False)
+            self.assertEqual(self.killed, [])
+            detail["keep"] = False
+            gets.clear()
+            closed = handoff.workers_decide(self.ctx, "t2", "close", "finished", str(result), False)
+        self.assertEqual(gets, ["t2", "t2"])
+        self.assertEqual(closed["decision"]["outcome"], "closed")
+        self.assertEqual(closed["decision"]["evidence"]["scope"], "screen")
+        self.assertTrue(closed["decision"]["evidence"]["partial_history"])
+        self.assertEqual(self.killed, ["t2"])
+
+    def test_antigravity_screen_fallback_keeps_the_other_safeguards(self):
+        self.herdr["t2"]["agent"] = "antigravity"
+        self.capture()
+        self.call(handoff.workers_inspect)
+        empty, result = self.root / "empty.md", self.root / "review.md"
+        empty.write_text(" \n")
+        result.write_text("Completed review.")
+        detail = dict(self.herdr["t2"], foreground={"name": "agy", "pid": 20},
+                      status={"app": "antigravity", "state": "done"})
+        gets = []
+
+        def screen_only(*args, timeout=8):
+            if args[0] == "get":
+                gets.append(args[-1])
+                return detail if len(gets) % 2 else dict(detail, status_ms=gets and len(gets))
+            if args[0] == "read":
+                return {"complete": args[3] == "0", "text": "Completed review."}
+            return self.fake_hc(*args, timeout=timeout)
+
+        with patch.object(handoff, "hc", side_effect=screen_only):
+            # Without a nonempty absolute result file the strict history read still decides.
+            for location in (str(empty), "review.md", str(self.root / "missing.md")):
+                with self.assertRaisesRegex(handoff.Refusal, "incomplete read"):
+                    handoff.workers_decide(self.ctx, "t2", "close", "finished", location, False)
+            self.assertEqual(gets, [])
+            # A process that changes between the two identity checks is not closed.
+            with self.assertRaisesRegex(handoff.Refusal, "changed during evidence capture"):
+                handoff.workers_decide(self.ctx, "t2", "close", "finished", str(result), False)
+            # Malformed `hc get` output is refused, not a crash.
+            for broken in (["not", "a", "dict"], dict(detail, status="done", foreground="agy")):
+                with patch.object(handoff, "hc", side_effect=lambda *a, timeout=8, b=broken: (
+                        b if a[0] == "get" else screen_only(*a, timeout=timeout))):
+                    with self.assertRaises(handoff.Refusal):
+                        handoff.workers_decide(self.ctx, "t2", "close", "finished", str(result), False)
+        self.assertEqual(self.killed, [])
+        # Another agent with the same absolute result file still needs a complete history read.
+        self.herdr["t2"]["agent"] = "codex"
+        with patch.object(handoff, "hc", side_effect=screen_only):
+            with self.assertRaisesRegex(handoff.Refusal, "incomplete read"):
+                handoff.workers_decide(self.ctx, "t2", "close", "finished", str(result), False)
+        self.assertEqual(self.killed, [])
+
     def test_m5_a_restarted_foreground_program_is_not_closed(self):
         self.herdr["t2"] = dict(self.herdr["t2"], foreground={"name": "codex", "pid": 200})
         self.capture()
