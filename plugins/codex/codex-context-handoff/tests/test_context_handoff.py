@@ -260,7 +260,7 @@ class ContextHandoffTests(unittest.TestCase):
         with patch.object(handoff, "hc", side_effect=lambda *a: calls.append(a) or {}), (
             patch.object(handoff, "await_old_chat", return_value=("› ", 3))
         ), patch.object(handoff, "terminal_info", return_value=info), (
-            patch.object(handoff, "read_composer", return_value="› ")
+            patch.object(handoff, "read_screen", return_value="› ")
         ), patch.object(handoff.time, "sleep", side_effect=sleep), (
             patch.dict(os.environ, {"CODEX_CONTEXT_HANDOFF_GRACE": "30"})
         ):
@@ -274,10 +274,11 @@ class ContextHandoffTests(unittest.TestCase):
         state = handoff.store_for(self.root, "session", "turn")
         state.parent.mkdir()
         record = {"terminal": "t1", "cwd": str(self.root), "pid": 1, "session": "session",
-                  "transcript": str(self.transcript)}
+                  "transcript": str(self.transcript), "turn": "turn", "nonce": "a" * 24}
+        handoff.arm_guard(state, record)
         info = {"status": {"app": "codex", "state": "idle"}, "turn": 3}
         with patch.object(handoff, "terminal_info", return_value=info), (
-            patch.object(handoff, "read_composer", side_effect=["› ", None])
+            patch.object(handoff, "read_screen", side_effect=["› ", "› wait"])
         ), patch.object(handoff.time, "sleep"):
             with self.assertRaisesRegex(RuntimeError, "changed"):
                 handoff.hold_for_cancel(record, state, "› ", 30, 3)
@@ -287,10 +288,11 @@ class ContextHandoffTests(unittest.TestCase):
         state = handoff.store_for(self.root, "session", "turn")
         state.parent.mkdir()
         record = {"terminal": "t1", "cwd": str(self.root), "pid": 1, "session": "session",
-                  "transcript": str(self.transcript)}
+                  "transcript": str(self.transcript), "turn": "turn", "nonce": "a" * 24}
+        handoff.arm_guard(state, record)
         infos = [{"status": {"app": "codex", "state": "idle"}, "turn": t} for t in (3, 3, 4)]
         with patch.object(handoff, "terminal_info", side_effect=infos), (
-            patch.object(handoff, "read_composer", return_value="› ")
+            patch.object(handoff, "read_screen", return_value="› ")
         ), patch.object(handoff.time, "sleep"):
             with self.assertRaisesRegex(RuntimeError, "changed"):
                 handoff.hold_for_cancel(record, state, "› ", 30, 3)
@@ -374,8 +376,7 @@ class ContextHandoffTests(unittest.TestCase):
 
     def test_composer_refuses_a_draft(self):
         screen = "› Ask Codex to do anything\n\n› My unsent draft\n  model"
-        with patch.object(handoff, "hc", return_value={"complete": True, "text": screen}):
-            self.assertIsNone(handoff.read_composer("t1"))
+        self.assertIsNone(handoff.screen_identity(screen))
 
     def test_completed_work_does_not_create_a_note(self):
         state = handoff.store_for(self.root, "old", "turn")
@@ -395,7 +396,7 @@ class ContextHandoffTests(unittest.TestCase):
         state = handoff.store_for(self.root, session, "turn")
         state.parent.mkdir(exist_ok=True)
         record = {"session": session, "turn": "turn", "cwd": str(self.root), "terminal": "t1", "pid": 123,
-                  "transcript": str(self.transcript), "nonce": "a" * 24}
+                  "transcript": str(self.transcript), "nonce": "a" * 24, "offset": 0}
         state.write_text(json.dumps(record))
         state.with_suffix(".md").write_text("note\n")
         handoff.arm_guard(state, record)
@@ -470,8 +471,7 @@ class ContextHandoffTests(unittest.TestCase):
         self.assertEqual(handoff.composer_text(multiline), "first\nsecond")
         self.assertEqual(handoff.prompt_state(bare, OLD), "no placeholder")
         self.assertEqual(handoff.prompt_state(draft(FRESH, "a\n  b\n  c"), OLD), "no prompt in the footer")
-        with patch.object(handoff, "hc", return_value={"complete": True, "text": newline}):
-            self.assertIsNone(handoff.read_composer("t1"))
+        self.assertIsNone(handoff.screen_identity(newline))
         for screen in (newline, bare):
             with self.assertRaises(RuntimeError):
                 self.fresh_wait((0, "working", 5, FRESH), (4, "working", 5, screen), (20, "idle", 6, FRESH))
@@ -1890,8 +1890,9 @@ class GoalTransferTests(unittest.TestCase):
         self.db.unlink()
         record = json.loads(self.state.read_text())
         info = {"status": {"app": "codex", "state": "idle"}, "turn": 3}
+        handoff.arm_guard(self.state, record)
         with patch.object(handoff, "terminal_info", return_value=info), (
-            patch.object(handoff, "read_composer", return_value="› ")
+            patch.object(handoff, "read_screen", return_value="› ")
         ), patch.object(handoff.time, "sleep", side_effect=lambda _: self.set_goal()):
             with self.assertRaisesRegex(RuntimeError, "appeared in this chat"):
                 handoff.hold_for_cancel(record, self.state, "› ", 30, 3)
@@ -2111,7 +2112,7 @@ class GoalTransferTests(unittest.TestCase):
         with patch.object(handoff, "hc", side_effect=lambda *a: calls.append(a) or {}), (
             patch.object(handoff, "await_old_chat", return_value=("› ", 3))
         ), patch.object(handoff, "terminal_info", return_value=info), (
-            patch.object(handoff, "read_composer", return_value="› ")
+            patch.object(handoff, "read_screen", return_value="› ")
         ), patch.object(handoff.time, "sleep", side_effect=lambda _: self.revoke()), (
             patch.dict(os.environ, {"CODEX_CONTEXT_HANDOFF_GRACE": "30"})
         ):
