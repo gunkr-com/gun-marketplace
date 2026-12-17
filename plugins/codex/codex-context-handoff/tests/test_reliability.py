@@ -2081,6 +2081,25 @@ class SwitchEntryTests(Base):
         self.assertEqual(self.switch().returncode, 1)
         self.assertTrue(self.state.with_suffix(".closed").is_file())
 
+    def test_a_launch_that_loses_the_terminal_lock_changes_nothing_at_the_real_entry(self):
+        import fcntl
+        self.shim("echo called >> " + shlex.quote(str(self.root / "calls")))
+        for armed in (True, False):
+            with self.subTest(armed=armed):
+                if armed:
+                    handoff.arm_guard(self.state, self.record)
+                else:
+                    handoff.disarm_guard(self.state, self.record)
+                with open(self.root / "t1.lock", "w") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX)  # another launcher holds the terminal lock
+                    result = self.switch()
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("Another handoff is switching terminal t1", result.stderr)
+                self.assertFalse(self.state.with_suffix(".closed").exists())
+                self.assertFalse((self.root / "t1.notice").exists())
+                self.assertEqual(handoff.guard_armed(self.state, self.record), armed)
+        self.assertFalse((self.root / "calls").exists())
+
     def test_an_ended_handoff_is_not_switched_at_the_real_entry(self):
         self.shim("echo called >> " + shlex.quote(str(self.root / "calls")))
         for suffix in (".received", ".cancelled", ".closed"):
