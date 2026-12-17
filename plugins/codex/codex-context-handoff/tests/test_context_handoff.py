@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -1114,7 +1115,8 @@ class GoalTransferTests(unittest.TestCase):
         active, paused = line("active", 858000, 1), line("paused", 858236, PAUSED_MS // 1000)
         cases = {
             "model refused (DB still active)": (dict(status="active"), None, "active goal was not paused", "Work continues here"),
-            "no active before paused": ({}, [exec_call("c", both), exec_output("c", paused)], "no active Goal", "paused but"),
+            "no active before paused": ({}, [exec_call("c", both.replace(get, "")), exec_output("c", paused)],
+                                        "no active Goal", "paused but"),
             "other createdAt": ({}, [exec_call("c", both), exec_output("c", active, line(
                 "paused", 858236, PAUSED_MS // 1000, created=1))], "not the Goal armed", "paused but"),
             "other objective": ({}, [exec_call("c", both), exec_output("c", active, line(
@@ -2234,13 +2236,173 @@ class GoalTransferTests(unittest.TestCase):
         self.assertTrue((canonical / "fresh" / ".received-from").is_file())
 
 
+    # --- 0.6.4: Codex 0.178 names the native Goal tools in the `goals` namespace ---
+
+    GET_NS = 'text(await tools.goals__get_goal({}))\n'
+    PAUSE_NS = 'text(await tools.goals__update_goal({status:"paused"}))\n'
+    # What the model wrote in a live Codex 0.177.4 transfer (isolated QA, 2026-12-17).
+    STORED_GET = 'const result = await tools.goals__get_goal({})\nstore("handoff_goal", result)\ntext(result)\n'
+    # Codex's own record of the Goal objective: no call ID, pairs with nothing (Dec 14 rollout).
+    OBJECTIVE_ROW = response(type="function_call_output", name="goal_objective", namespace="agent", output=OBJECTIVE)
+
+    def ns_rows(self, budget, get="g", update="u"):
+        line = lambda status, used, at: goal_line(status, used, at, budget=budget)
+        return [exec_call(get, self.GET_NS), exec_output(get, line("active", 858000, PAUSED_MS // 1000 - 9)),
+                exec_call(update, self.PAUSE_NS), exec_output(update, line("paused", 858236, PAUSED_MS // 1000))]
+
+    def test_goal_tool_names_and_minimal_scripts(self):
+        for name in ("get_goal", "goals__update_goal", "functions.goals__create_goal", "functions.update_goal"):
+            self.assertIn(handoff.goal_tool(name), handoff.GOAL_TOOLS, name)
+        for name in ("mcp__x__update_goal", "goal_objective", "goals.update_goal", "goals__exec_command", None):
+            self.assertIsNone(handoff.goal_tool(name), name)
+        self.assertEqual(handoff.goal_tool("update_goal", "goals"), "update_goal")
+        self.assertIsNone(handoff.goal_tool("update_goal", "mcp__x"))
+        calls = handoff.script_goal_calls
+        self.assertEqual(calls(self.GET_NS + self.PAUSE_NS), ([("get_goal", False, True), ("update_goal", True, True)], []))
+        self.assertEqual(calls("// pause it\nawait tools.update_goal({ \"status\": 'paused', });  // done\n"),
+                         ([("update_goal", True, False)], []))
+        self.assertEqual(calls('text(await tools.goals__update_goal({status:"complete"}))'), ([("update_goal", False, True)], []))
+        self.assertEqual(calls(self.STORED_GET), ([("get_goal", False, False)], []))
+        self.assertEqual(calls('text(JSON.stringify(await tools["goals__get_goal"]({})))'), ([("get_goal", False, False)], []))
+        # Mentions in strings or comments are not calls.
+        self.assertEqual(calls('// then update_goal\ntext(await tools.exec_command({cmd:"rg \'update_goal|'
+                               'tools.goals__create_goal(\' hooks", max_output_tokens:2000}))'), ([], []))
+        # Any other use is unknown: counted, never evidence.
+        for script, unknown in (('const u = tools.goals__update_goal; text(await u({status:"paused"}))', ["update_goal"]),
+                                ('text(await tools.exec_command({cmd: tools.goals__create_goal}))', ["create_goal"]),
+                                ('x.tools.update_goal({})', ["update_goal"]),
+                                ('await tools.goals__update_goal({status: s})', ["update_goal"]),
+                                ('tools[name]()', ["update_goal", "create_goal"])):
+            self.assertEqual(calls(script), ([], unknown), script)
+        # Malformed arguments fail fast (the Stop hook has 10 s).
+        start = time.perf_counter()
+        for script in ('text(await tools.goals__update_goal({' + ('status: "paused" ' + ' ' * 7) * 400,
+                       'text(await tools.goals__update_goal({' + 'a:1 ' * 2000, 'text(await tools.goals__update_goal(' + '{ ' * 3000):
+            self.assertEqual(calls(script), ([], ["update_goal"]))
+        self.assertLess(time.perf_counter() - start, 0.5)
+        # A template, regular expression, division or unterminated string is not read at all.
+        for script in ("text(`update_goal`)", "a = 1/2", "x = 'update_goal", "x" * 20_001):
+            self.assertIsNone(calls(script), script)
+
+    def test_namespaced_exec_transfers_through_stop_and_is_recreated(self):
+        self.arm(token_budget=1_000_000)
+        self.pause(budget=1_000_000, rows=[self.OBJECTIVE_ROW, *self.ns_rows(1_000_000)])
+        result, launch = self.capture()
+        launch.assert_called_once()
+        moved = json.loads(self.state.with_suffix(".goal.json").read_text())
+        self.assertEqual((moved["remaining"], moved["goal_id"]), (141764, "g"))
+        handoff.arm_guard(self.state, json.loads(self.state.read_text()))
+        self.deliver()
+        self.set_goal(thread="fresh", tokens_used=0, token_budget=141764, created_at_ms=PAUSED_MS + 9000)
+        self.assertEqual(self.fresh_stop(), {})
+        self.assertTrue((self.root / "fresh" / ".goal-restored").is_file())
+
+    def test_namespaced_mid_turn_transfer_like_the_dec_14_chat(self):
+        self.active_goal_turn(budget=1_000_000)
+        self.gate_arm()
+        self.assertEqual(self.pre("goals__get_goal"), {})
+        self.assertTrue(denied(self.pre("goals__create_goal", {"objective": "x"})))
+        shell = exec_call("s", 'text(await tools.exec_command({cmd:"rg -n \'update_goal|create_goal\' x"}))')
+        self.append(shell, exec_output("s", "{}"), self.OBJECTIVE_ROW)
+        self.assertEqual(self.pre("goals__update_goal", {"status": "paused"}), {})
+        self.append(*self.ns_rows(1_000_000))
+        self.set_goal(status="paused", tokens_used=858236, updated_at_ms=PAUSED_MS, time_used_seconds=4597,
+                      token_budget=1_000_000)
+        with patch.object(handoff, "calls_before", wraps=handoff.calls_before) as before:
+            result, launch = self.capture()
+        launch.assert_called_once()
+        self.assertTrue(all(None not in args[2] for args, _ in before.call_args_list))
+
+    def test_namespaced_transfers_fail_closed(self):
+        budget = 1_000_000
+        get, pause = self.ns_rows(budget)[:2], self.ns_rows(budget)[2:]
+        paused = exec_output("u", goal_line("paused", 858236, PAUSED_MS // 1000, budget=budget))
+        cases = {
+            "pause through an alias": ([*get, exec_call("a", 'const u = tools.goals__update_goal; text(await u('
+                                       '{status:"paused"}))'), exec_output("a", paused["payload"]["output"][1]["text"])],
+                                       "no paused Goal"),
+            "pause printed by a get_goal in the same script": ([exec_call("b", self.GET_NS + 'await tools.goals__update_goal('
+                                                               '{status:"paused"})'), exec_output("b", paused["payload"]
+                                                               ["output"][1]["text"])], "not printed by update_goal"),
+            "second update": ([*get, *pause, exec_call("d", 'text(await tools.goals__update_goal({status:"complete"}))'),
+                               exec_output("d", "{}")], "exactly as requested"),
+            "create_goal": ([*get, *pause, exec_call("d", "text(await tools.goals__create_goal({objective:'x'}))")],
+                            "exactly as requested"),
+            "mention in a script that is not read": ([*get, *pause, exec_call("d", "text(`update_goal`)")],
+                                                     "exactly as requested"),
+            "mention in another custom tool": ([*get, *pause, response(type="custom_tool_call", name="apply_patch",
+                                                call_id="p", input="*** update_goal")], "exactly as requested"),
+            "update in an unknown namespace": ([*get, response(type="function_call", name="update_goal", namespace="other",
+                                             arguments='{"status":"paused"}', call_id="o"), response(
+                type="function_call_output", call_id="o", output=paused["payload"]["output"][1]["text"])], "no paused Goal"),
+            "update of an MCP tool": ([*get, response(type="function_call", name="update_goal", namespace="mcp__x",
+                                       arguments='{"status":"paused"}', call_id="o"), response(
+                type="function_call_output", call_id="o", output=paused["payload"]["output"][1]["text"])], "exactly as requested"),
+            "repeated status key": ([*get, exec_call("u", 'text(await tools.goals__update_goal({status: "paused", '
+                                    'status: null}))'), paused], "not printed by update_goal"),
+            "output of another kind": ([*get, exec_call("u", self.PAUSE_NS), response(
+                type="function_call_output", call_id="u", output=paused["payload"]["output"][1]["text"])], "no paused Goal"),
+            "second output for one call": ([exec_call("u", self.PAUSE_NS), exec_output("u", "{}"), paused],
+                                           "no paused Goal"),
+        }
+        for name, (rows, closed) in cases.items():
+            with self.subTest(name):
+                shutil.rmtree(self.root / "session", ignore_errors=True)
+                self.arm(token_budget=budget)
+                self.pause(rows=rows, budget=budget)
+                result, launch = self.capture()
+                launch.assert_not_called()
+                self.assertIn(closed, self.state.with_suffix(".closed").read_text())
+                self.assertFalse(self.state.with_suffix(".goal.json").exists())
+
+    def test_older_script_forms_still_transfer(self):
+        budget = 1_000_000
+        line = lambda status, used, at: goal_line(status, used, at, budget=budget)
+        active, paused = line("active", 858000, PAUSED_MS // 1000 - 9), line("paused", 858236, PAUSED_MS // 1000)
+        alias = lambda call, code: response(type="custom_tool_call", call_id=call, name="exec", namespace="functions",
+                                            input=code)
+        forms = {
+            "stored result (live 0.177.4)": [exec_call("g", self.STORED_GET), exec_output("g", active),
+                                             exec_call("u", self.PAUSE_NS), exec_output("u", paused)],
+            "named result and JSON.stringify": [
+                exec_call("g", 'text(JSON.stringify(await tools.get_goal({})))'), exec_output("g", active),
+                exec_call("u", 'const r = await tools.update_goal({status: "paused"});\ntext(r);'), exec_output("u", paused)],
+            "exec in the functions namespace": [alias("g", self.GET_NS), exec_output("g", active),
+                                                response(type="custom_tool_call", call_id="u", name="functions.exec",
+                                                         input=self.PAUSE_NS), exec_output("u", paused)],
+        }
+        for name, rows in forms.items():
+            with self.subTest(name):
+                shutil.rmtree(self.root / "session", ignore_errors=True)
+                self.arm(token_budget=budget)
+                self.pause(rows=rows, budget=budget)
+                self.capture()[1].assert_called_once()
+
+    def test_direct_calls_in_the_goals_namespace_are_evidence(self):
+        self.arm()
+        line = lambda status, used, at: goal_line(status, used, at)
+        self.pause(rows=[
+            response(type="function_call", name="get_goal", namespace="goals", arguments="{}", call_id="a"),
+            response(type="function_call_output", call_id="a", output=line("active", 858000, PAUSED_MS // 1000 - 9)),
+            response(type="function_call", name="update_goal", namespace="goals", arguments='{"status":"paused"}',
+                     call_id="b"),
+            response(type="function_call_output", call_id="b", output=line("paused", 858236, PAUSED_MS // 1000)),
+        ])
+        self.capture()[1].assert_called_once()
+
+    def test_ordinary_handoff_denies_namespaced_goal_tools(self):
+        self.goal_turn(trigger="user")
+        self.assertEqual(self.pre("goals__update_goal", {"status": "paused"}), {})  # Goal tools never arm
+        self.assertTrue(denied(self.pre()))
+        reason = self.pre("goals__update_goal", {"status": "paused"})["hookSpecificOutput"]["permissionDecisionReason"]
+        self.assertIn("no Goal tool may run while this chat hands off", reason)
+
 FAKE_CODEX = """import json, os, sys
 with open(os.environ["RECORD"], "w") as out:
     json.dump({"argv": sys.argv[1:], "optin": os.environ.get("CODEX_CONTEXT_HANDOFF"),
                "force": os.environ.get("CODEX_HERDR_FULL_ACCESS")}, out)
 """
 BYPASS = "--dangerously-bypass-approvals-and-sandbox"
-
 
 class LauncherTests(unittest.TestCase):
     def setUp(self):

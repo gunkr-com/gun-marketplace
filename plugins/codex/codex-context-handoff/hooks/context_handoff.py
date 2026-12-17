@@ -60,6 +60,10 @@ SETTLE = 2.0  # seconds the fresh chat must stay idle with an empty prompt befor
 # Submitted as the whole prompt, this reaches the model and arms a handoff (and a Goal transfer) right away.
 NOW = {"handoff now", "핸드오프 지금"}
 GOAL_TOOLS = {"get_goal", "update_goal", "create_goal"}
+# Codex groups its native Goal tools in the `goals` namespace: code mode exposes them as
+# `tools.goals__get_goal` (seen in Codex 0.177.4), older builds as `tools.get_goal`, and a direct call may carry
+# the namespace in its own field. Only these exact spellings are the native tools.
+GOAL_NAMESPACE = "goals"
 CODE_MODE = "exec"  # code mode's script tool; each nested tool call gets its own PreToolUse
 MAX_ATTEMPTS = 3  # Goal transfer (or tool-boundary handoff) attempts per chat that user input may put off
 PLAIN_RETRY = ".handoff-retry"  # put-off tool-boundary handoffs of a chat without an active Goal
@@ -597,6 +601,14 @@ def goal_wait(folder, why, marker=".goal-wait"):
     return {"systemMessage": f"Context handoff is waiting: {why}. Codex auto-compaction will handle context."}
 
 
+# The only script shapes the transfer proof reads (see `script_goal_calls`).
+CODE_MODE_GOAL_STEPS = (
+    "In code mode, make each Goal call its own exec script with nothing else in it: one "
+    "text(await tools.<Goal tool as listed in your tools>(...)), e.g. text(await tools.goals__get_goal({})), then "
+    'text(await tools.goals__update_goal({status: "paused"})) with the literal status "paused".'
+)
+
+
 def goal_request(goal, nonce):
     if not goal:
         return ""
@@ -611,6 +623,7 @@ def goal_request(goal, nonce):
         "1. Call get_goal and print its raw result with text().\n"
         '2. Only if its status is "active": call update_goal with status "paused" and print its raw result. '
         "This pause only moves the Goal to the fresh chat. Do no more Goal work after it.\n"
+        f"{CODE_MODE_GOAL_STEPS}\n"
         f"3. Start your final answer with: HANDOFF READY {nonce} GOAL transferred\n"
         f'   If the status was not "active", do not change it and use: HANDOFF READY {nonce} GOAL left\n'
         "Do not create, resume or edit any Goal in this chat."
@@ -693,19 +706,9 @@ def user_input(rows, exempt=None, counts=None):
 def pause_index(rows):
     """The index just past the first tool output that printed the Goal paused by `update_goal paused`
     (len(rows) when there is none): input before it may put a transfer off, input after it may not."""
-    calls = {}
-    for index, (row_type, item) in enumerate(rows):
-        if row_type != "response_item":
-            continue
-        kind, call = item.get("type"), item.get("call_id")
-        if kind == "custom_tool_call" and item.get("name") == "exec":
-            code = str(item.get("input") or "")
-            calls[call] = "tools.update_goal" in code and "paused" in code
-        elif kind == "function_call" and item.get("name") == "update_goal":
-            calls[call] = "paused" in str(item.get("arguments") or "")
-        elif kind in {"custom_tool_call_output", "function_call_output"} and calls.get(call):
-            if any(goal.get("status") == "paused" for goal in output_goals(item.get("output"))):
-                return index + 1
+    for index, pairs in goal_outputs(rows):
+        if any(pause and goal.get("status") == "paused" for goal, pause in pairs):
+            return index + 1
     return len(rows)
 
 
@@ -734,10 +737,11 @@ def armed_rows(record):
     after = rows_after(record["transcript"], record["offset"])
     if after is None:
         return None
+    # A row without a string call ID (Codex's own `goal_objective` output, say) pairs with nothing.
     outputs = {item.get("call_id") for row_type, item in after if row_type == "response_item"
-               and item.get("type") in {"custom_tool_call_output", "function_call_output"}}
+               and item.get("type") in {"custom_tool_call_output", "function_call_output"} and has_call_id(item)}
     calls = {item.get("call_id") for row_type, item in after if row_type == "response_item"
-             and item.get("type") in {"custom_tool_call", "function_call"}}
+             and item.get("type") in {"custom_tool_call", "function_call"} and has_call_id(item)}
     return calls_before(record["transcript"], record["offset"], outputs - calls) + after
 
 
@@ -764,18 +768,107 @@ def calls_before(path, offset, wanted):
     return [("response_item", item) for item in found.values()]
 
 
+def goal_tool(name, namespace=None):
+    """The native Goal tool (`get_goal`, `update_goal`, `create_goal`) a tool name stands for, or None:
+    the bare or `goals__` name, with no namespace or the `goals` or `functions` one. MCP names never are."""
+    if not isinstance(name, str) or namespace not in (None, "", GOAL_NAMESPACE, "functions"):
+        return None
+    name = name[len("functions."):] if name.startswith("functions.") else name
+    name = name[len(GOAL_NAMESPACE) + 2:] if name.startswith(GOAL_NAMESPACE + "__") else name
+    return name if name in GOAL_TOOLS else None
+
+
+def asks_pause(args):
+    return isinstance(args, dict) and args.get("status") == "paused"
+
+
+GOAL_NAME = r"(?:goals__)?(?:get|update|create)_goal"
+JS_LITERAL = r"""(?:"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|-?\d+|true|false|null)"""
+JS_KEY = r"""(?:[\w$]+|"[\w$]+"|'[\w$]+')"""
+JS_PAIR = re.compile(rf"""["']?([\w$]+)["']?\s*:\s*({JS_LITERAL})""")
+# Pairs need commas between them and allow one trailing comma; no two whitespace runs are adjacent, so a
+# malformed argument fails in linear time (the Stop hook has 10 s).
+JS_OBJECT = rf"""\{{\s*(?:{JS_KEY}\s*:\s*{JS_LITERAL}(?:\s*,\s*{JS_KEY}\s*:\s*{JS_LITERAL})*(?:\s*,)?\s*)?\}}"""
+# Comments and ordinary strings are skipped whole. A Goal call is `tools.<name>(...)` or
+# `tools["<name>"](...)` whose argument, if any, is a flat object of literals; `text(await ` right before
+# it means its result is printed as is. Any other Goal name or `tools[` lookup is an unknown use, and a
+# template, regular expression, division or unterminated string makes the script unreadable.
+JS_SCAN = re.compile(rf"""
+    (?P<skip>//[^\n]*|/\*[\s\S]*?\*/|"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*')
+  | (?P<call>(?P<text>\btext\(\s*await\s+)?(?<![\w$.])tools\s*(?:\.\s*(?P<prop>{GOAL_NAME})(?![\w$])
+      |\[\s*(?P<q>["'])(?P<key>{GOAL_NAME})(?P=q)\s*\])
+      \s*\((?:\s*(?P<args>{JS_OBJECT}))?\s*\))
+  | (?P<name>(?<![\w$]){GOAL_NAME}(?![\w$])|(?<![\w$.])tools\s*\[)
+  | (?P<odd>[`/"'])
+""", re.X)
+MAX_SCRIPT = 20_000
+
+
+def script_goal_calls(code):
+    """([(Goal tool, asks to pause, printed as is)], [Goal tools it may use otherwise]) for a code-mode
+    script, or None if it cannot be read (then every mention counts, as before 0.6.4)."""
+    if len(code) > MAX_SCRIPT:
+        return None
+    calls, unknown = [], []
+    for match in JS_SCAN.finditer(code):
+        if match["odd"]:
+            return None
+        if match["call"]:
+            tool = goal_tool(match["prop"] or match["key"])
+            # As in JavaScript, a repeated key keeps its last value; a value that is not a string is None.
+            pause = tool == "update_goal" and asks_pause({k: v[1:-1] if v[:1] in "\"'" else None
+                                                          for k, v in JS_PAIR.findall(match["args"] or "")})
+            calls.append((tool, pause, bool(match["text"])))
+        elif match["name"]:
+            tool = goal_tool(match["name"])
+            unknown += [tool] if tool else ["update_goal", "create_goal"]
+    return calls, unknown
+
+
+def tool_goal_calls(item):
+    """`script_goal_calls` for a code-mode `exec` call or a direct call; None for another custom tool."""
+    if item.get("type") == "custom_tool_call":
+        exec_call = item.get("namespace") in (None, "", "functions") and item.get("name") in {
+            CODE_MODE, "functions." + CODE_MODE}
+        return script_goal_calls(str(item.get("input") or "")) if exec_call else None
+    tool = goal_tool(item.get("name"), item.get("namespace"))
+    if tool is None:  # one in an unknown namespace still counts but proves nothing; an MCP tool is not one
+        return [], [] if str(item.get("namespace") or "").startswith("mcp__") else [goal_tool(item.get("name"))]
+    try:
+        args = json.loads(item.get("arguments") or "{}")
+    except (TypeError, ValueError):
+        args = None
+    return [(tool, tool == "update_goal" and asks_pause(args), True)], []
+
+
+def has_call_id(item):
+    return isinstance(item.get("call_id"), str) and bool(item["call_id"])
+
+
+def goal_evidence(item):
+    """[(asks to pause, printed as is)] for the `get_goal` and `update_goal` calls of a tool call that
+    may print the Goal; None for any other row."""
+    if not has_call_id(item) or item.get("type") not in {"custom_tool_call", "function_call"}:
+        return None
+    read = tool_goal_calls(item)
+    calls = [(pause, printed) for tool, pause, printed in (read or ([], []))[0] if tool != "create_goal"]
+    return calls or None
+
+
 def goal_calls(rows):
-    """(update_goal, create_goal) invocations in the model's tool calls."""
+    """(update_goal, create_goal) invocations in the model's tool calls; every unknown use counts, and so
+    does every mention in a script or other custom tool input that cannot be read."""
     updates = creates = 0
     for row_type, item in rows:
-        if row_type != "response_item":
+        if row_type != "response_item" or item.get("type") not in {"custom_tool_call", "function_call"}:
             continue
-        if item.get("type") == "custom_tool_call":
+        read = tool_goal_calls(item)
+        if read is None:
             code = str(item.get("input") or "")
-            updates, creates = updates + code.count("update_goal"), creates + code.count("create_goal")
-        elif item.get("type") == "function_call":
-            updates += item.get("name") == "update_goal"
-            creates += item.get("name") == "create_goal"
+            names = ["update_goal"] * code.count("update_goal") + ["create_goal"] * code.count("create_goal")
+        else:
+            names = [tool for tool, _, _ in read[0]] + read[1]
+        updates, creates = updates + names.count("update_goal"), creates + names.count("create_goal")
     return updates, creates
 
 
@@ -802,25 +895,30 @@ def output_goals(output):
     return goals
 
 
-def goal_snapshots(rows):
-    """(goal, came from an update_goal call asking for paused) for each Goal tool output, in order."""
-    calls, snapshots = {}, []
-    for row_type, item in rows:
+def goal_outputs(rows):
+    """(index, [(goal, came from update_goal paused)]) for each Goal tool output, paired with its call by
+    call ID and kind (custom tool or function), once. Goals map one to one onto calls printed as is;
+    otherwise each counts as from the pause only if every Goal call of that tool call asked for it."""
+    calls = {}
+    for index, (row_type, item) in enumerate(rows):
         if row_type != "response_item":
             continue
         kind, call = item.get("type"), item.get("call_id")
-        if not isinstance(call, str):
-            continue
-        if kind == "custom_tool_call" and item.get("name") == "exec":
-            code = str(item.get("input") or "")
-            if "tools.get_goal" in code or "tools.update_goal" in code:
-                calls[call] = "tools.update_goal" in code and "paused" in code
-        elif kind == "function_call" and item.get("name") in {"get_goal", "update_goal"}:
-            calls[call] = item["name"] == "update_goal" and "paused" in str(item.get("arguments") or "")
-        elif kind in {"custom_tool_call_output", "function_call_output"} and call in calls:
-            update = calls.pop(call)
-            snapshots.extend((goal, update) for goal in output_goals(item.get("output")))
-    return snapshots
+        evidence = goal_evidence(item)
+        if evidence is not None:
+            calls[(kind + "_output", call)] = evidence
+        elif has_call_id(item) and (kind, call) in calls:
+            evidence, goals = calls.pop((kind, call)), output_goals(item.get("output"))
+            if len(goals) == len(evidence) and all(printed for _, printed in evidence):
+                flags = [pause for pause, _ in evidence]
+            else:
+                flags = [all(pause for pause, _ in evidence)] * len(goals)
+            yield index, list(zip(goals, flags))
+
+
+def goal_snapshots(rows):
+    """(goal, came from an update_goal call asking for paused) for each Goal tool output, in order."""
+    return [pair for _, pairs in goal_outputs(rows) for pair in pairs]
 
 
 def prior_lineage(folder, goal):
@@ -1321,7 +1419,7 @@ def gate_hook(payload, root, terminal):
         with open_lock(state.with_suffix(".gate-lock")):
             return gate_decision(payload, state, record)
     name = tool_name(payload)
-    if name in GOAL_TOOLS or (folder / ".off").exists():
+    if goal_tool(name) or (folder / ".off").exists():
         return {}
     latest = recent_turn(transcript)
     limit = threshold()
@@ -1379,7 +1477,7 @@ def gate_reminder(record, locked, why):
     return (
         f"Codex Context Handoff: {why} Call get_goal and update_goal with status \"paused\" (print both raw "
         f"results), then end the turn: start your final answer with HANDOFF READY {nonce} GOAL transferred, then "
-        "the handoff note. Do not create or edit any other Goal."
+        f"the handoff note. Do not create or edit any other Goal. {CODE_MODE_GOAL_STEPS}"
     )
 
 
@@ -1409,17 +1507,18 @@ def gate_decision(payload, state, record):
         new_private_file(state.with_suffix(".released"), "context was compacted below the threshold\n")
         put_off(state, record, "the context was compacted below the threshold")
         return {}
+    goal = goal_tool(name)
     allowed, why = False, "this tool call was denied while the Goal transfer is armed."
-    if name == "get_goal" or (name == CODE_MODE and not locked):
+    if goal == "get_goal" or (name == CODE_MODE and not locked):
         allowed = True  # after the pause even a script is not needed: only the final answer is
     elif unreadable:
         why = f"the Goal state could not be read ({row}), so no other work may run during the transfer."
-    elif name == "update_goal":
-        if not locked and tool_args(payload).get("status") == "paused":
+    elif goal == "update_goal":
+        if not locked and asks_pause(tool_args(payload)):
             allowed, gate["updated"] = True, "paused"
         else:
             why = "only one update_goal, with status paused, is allowed for the Goal transfer."
-    elif name == "create_goal":
+    elif goal == "create_goal":
         why = "create_goal is not allowed in this chat during a Goal transfer."
     elif not locked and gate.get("checkpoint", 0) > 0:
         allowed, gate["checkpoint"] = True, gate["checkpoint"] - 1
@@ -1475,7 +1574,7 @@ def plain_gate_decision(payload, state, record, gate):
         return release(state, record, "the context was compacted below the threshold")
     name = tool_name(payload)
     allowed, why = False, "this tool call was denied while the handoff is armed."
-    if name in GOAL_TOOLS:
+    if goal_tool(name):
         why = f"{name} is not part of this handoff; no Goal tool may run while this chat hands off."
     elif gate.get("checkpoint", 0) <= 0:
         why = "the safe-checkpoint allowance is used up."
