@@ -2346,9 +2346,8 @@ def read_screen(terminal):
     return result.get("text", "") if result.get("complete") else None
 
 
-def footer_prompt(screen):
-    """(prompt line, line beneath it) from the footer, or None when the footer has no prompt."""
-    lines = screen.rstrip().splitlines()
+def footer_index(lines):
+    """The index of the footer's prompt line, or None when the footer has no prompt."""
     # The prompt must be in the footer, beneath any transcript or dialogs.
     for index in range(len(lines) - 1, max(len(lines) - 1 - WRAPPED_FOOTER, -1), -1):
         if not lines[index].startswith("›"):
@@ -2356,9 +2355,29 @@ def footer_prompt(screen):
         beneath = lines[index + 1:]
         # Within the usual footer, or the placeholder above a status that a narrow terminal wrapped.
         if len(beneath) < FOOTER or (lines[index].rstrip() == PLACEHOLDER and wrapped_status(beneath)):
-            return lines[index], beneath[0] if beneath else ""
+            return index
         return None
     return None
+
+
+def footer_prompt(screen):
+    """(prompt line, line beneath it) from the footer, or None when the footer has no prompt."""
+    lines = screen.rstrip().splitlines()
+    index = footer_index(lines)
+    if index is None:
+        return None
+    beneath = lines[index + 1:]
+    return lines[index], beneath[0] if beneath else ""
+
+
+def screen_identity(screen):
+    """What only the chat itself changes on a screen with an empty composer: every line down to the footer's
+    prompt line (the chat's history and the empty prompt). The status lines beneath it may redraw. None when
+    the screen is unreadable, has no prompt in its footer or holds text."""
+    if screen is None or composer_text(screen) != "":
+        return None
+    lines = screen.rstrip().splitlines()
+    return tuple(line.rstrip() for line in lines[:footer_index(lines) + 1])
 
 
 def wrapped_status(beneath):
@@ -2378,11 +2397,6 @@ def composer_text(screen):
     if below.strip():  # a multi-line draft (or one starting with a newline) continues beneath
         return f"{prompt[1:].strip()}\n{below.strip()}".strip()
     return "" if COMPOSER.fullmatch(prompt) else prompt[1:].strip()
-
-
-def read_composer(terminal):
-    screen = read_screen(terminal)
-    return screen if screen is not None and composer_text(screen) == "" else None
 
 
 def active_status(info):
@@ -2827,8 +2841,8 @@ def prompt_state(screen, old_screen, history_ok=False):
         return "no prompt in the footer"
     if composer_text(screen):
         return "text in the composer"
-    if screen == old_screen:
-        return "old screen"
+    if screen == old_screen or (old_screen is not None and screen_identity(screen) == screen_identity(old_screen)):
+        return "old screen"  # the old chat, even with its status lines redrawn
     if sum(line.startswith("›") for line in screen.splitlines()) != 1 and not history_ok:
         return "old history"
     # A fresh chat shows its placeholder; a bare prompt may hide a draft starting with a newline.
@@ -3162,13 +3176,117 @@ def capture_manifest(record, state, into_note):
     return workers
 
 
+# A view of the original chat during the cancellation window that a bad observation can explain: a read Herdr
+# reported incomplete, a frame without the footer prompt, a status blip. Only these may be retried, and only once
+# the same chat is proven back at the same Herdr turn (see quiet_source); a draft, other history on a complete
+# read, a moved Herdr turn or another process is final.
+TRANSIENT = ("screen unreadable", "no prompt in the footer", "status working", "status done", "status idle",
+             "status unknown")
+
+
+def grace_change(info, turn, screen, identity, held_screen):
+    """The category of what differs from the idle chat held in the cancellation window (no screen text), or None.
+    What a person or Codex visibly did (a draft, a dialog, a blocked or failed status, other history) is named
+    before a status or turn blip, so erasing it later cannot make it look transient."""
+    if not info:
+        return "process or worktree"
+    status = active_status(info)
+    if screen is not None:
+        if composer_text(screen) or (footer_prompt(screen) is None and draft_above_footer(screen, held_screen)):
+            return "text in the composer"
+        if status in {"blocked", "error"}:
+            return f"status {status}"
+        if composer_text(screen) == "" and screen_identity(screen) != identity:
+            return "chat history"
+    elif status in {"blocked", "error"}:
+        return f"status {status}"
+    if status not in {"done", "idle"}:
+        return f"status {status or 'unknown'}"
+    if info.get("turn") != turn:
+        return "Herdr turn"
+    if screen is None:
+        return "screen unreadable"
+    if footer_prompt(screen) is None:
+        return "no prompt in the footer"
+    return None
+
+
+INCOMPLETE = "Herdr reported the screen read incomplete"
+
+
+def quiet_source(record, state, identity, turn=None):
+    """Why the original chat is not provably the one the handoff held, unchanged and without input; None when
+    it is: the same Codex process in the worktree at done or idle (at Herdr turn `turn` when given, as right
+    before /clear), the same history and empty prompt as the
+    held screen (a manual /clear or /new redraws the history), no turn in its transcript but held ones, no
+    input against the handoff, the guard, consent and Goal unchanged. Read again before any retry or /clear."""
+    if stopped(state):
+        return "the handoff was cancelled"
+    if not guard_armed(state, record):
+        return "the takeover guard for this terminal is missing"
+    if consent_revoked(state):
+        return consent_revoked(state)
+    changed = goal_changed(record)
+    if changed:
+        return changed
+    info = terminal_info(record["terminal"], record["cwd"], record["pid"])
+    if not info:
+        return "the terminal no longer runs the original Codex in this worktree"
+    if active_status(info) not in {"done", "idle"}:
+        return f"the original chat reports {active_status(info) or 'no status'}"
+    if turn is not None and info.get("turn") != turn:
+        return "Herdr's turn counter moved"
+    if old_chat_turns(record, state)[0] not in {"same", "held"}:
+        return "a new turn started in the original chat"
+    rows = rows_after(record["transcript"], record.get("offset"))
+    if rows is None or objected(rows, record, state):
+        return "input arrived in the original chat"
+    # Last: with everything else proven, an incomplete read is the only open point (INCOMPLETE).
+    screen = read_screen(record["terminal"])
+    if screen is None:
+        return INCOMPLETE
+    if identity is None or screen_identity(screen) != identity:
+        return "the original chat's screen is not the held one with an empty prompt"
+    return None
+
+
+def source_held(state, record):
+    """How many held deliveries (repeats included) reached the original chat, in its own session."""
+    return sum(e.get("session") == record["session"] for e in held_events(state))
+
+
+def same_chat_after_hold(record, state, bound, identity):
+    """Whether a retry's idle screen that differs from the bound one is still the original chat after worker
+    messages held in it: another delivery held in its own session, its transcript showing no turn but held,
+    finished, empty ones, and the old chat positively on screen (the bound history's last lines in order, or
+    the opening of a message held there on a prompt line, which survives a long message scrolling the rest away)."""
+    if identity is None or source_held(state, record) <= bound["held"] \
+            or old_chat_turns(record, state)[0] not in {"same", "held"}:
+        return False
+    history = [line for line in identity[:-1] if line.strip()]
+    tail = [line for line in bound["identity"][:-1] if line.strip()][-3:]
+    if tail and any(history[i:i + len(tail)] == tail for i in range(len(history) - len(tail) + 1)):
+        return True
+    openings = {" ".join(str(e.get("text") or "").split())[:24] for e in held_entries(state)
+                if e.get("session") == record["session"]} - {""}
+    return any(" ".join(line[1:].split()).startswith(tuple(openings)) for line in history if line.startswith("›"))
+
+
 def hold_for_cancel(record, state, screen, seconds, turn, held_base=0):
-    """Keep the idle, unchanged prompt and Herdr turn for the grace window; a change is final unless a
-    held worker message explains it (then the next attempt waits for the next idle boundary)."""
+    """Keep the idle chat (same process, status, Herdr turn, history and empty prompt) for the grace window.
+
+    The status lines beneath the prompt may redraw. A worker message the prompt hook held makes a change
+    retryable at the next idle boundary. A change of a TRANSIENT category that nothing explains is retried there
+    too, once quiet_source proves the same chat is back; anything else is final. Each category is logged by
+    name only, never with screen text."""
+    identity = screen_identity(screen)
     deadline = time.monotonic() + seconds
+    seen = set()
     while True:
         if stopped(state):
             raise RuntimeError("Handoff was cancelled before /clear.")
+        if not guard_armed(state, record):
+            raise RuntimeError("The takeover guard for this terminal is missing before /clear.")
         if consent_revoked(state):
             raise RuntimeError(f"{consent_revoked(state)} before /clear.")
         changed = goal_changed(record)
@@ -3177,35 +3295,69 @@ def hold_for_cancel(record, state, screen, seconds, turn, held_base=0):
         if held_seen(state) > held_base:
             raise Retryable("A Herdr worker message arrived during the cancellation window and was held.", "pre-clear")
         info = terminal_info(record["terminal"], record["cwd"], record["pid"])
-        if (
-            not info or active_status(info) not in {"done", "idle"} or info.get("turn") != turn
-            or read_composer(record["terminal"]) != screen
-        ):
-            settle_change(state, record, held_base, "pre-clear",
-                          "The terminal changed before /clear; the handoff note is left for manual recovery.")
+        now = read_screen(record["terminal"]) if info else None
+        change = grace_change(info, turn, now, identity, screen) if identity is not None else "screen unreadable"
+        if change is None and now != screen and "status lines" not in seen:
+            seen.add("status lines")
+            log("cancellation window: the status lines beneath the empty prompt redrew; not a change")
+        if change:
+            if change not in seen:
+                seen.add(change)
+                log(f"cancellation window: change seen ({change})")
+            transient = change.startswith(TRANSIENT)
+            try:
+                settle_change(state, record, held_base, "pre-clear", (
+                    f"The terminal changed before /clear ({change}); the handoff note is left for manual recovery."
+                ))
+            except Retryable:
+                raise
+            except RuntimeError:
+                why = quiet_source(record, state, identity, turn) if transient else None
+                if not transient or why is not None:
+                    log(f"cancellation window: {change} is final" + (f" ({why})" if why else ""))
+                    if not transient or stopped(state):
+                        raise
+                    raise RuntimeError(f"The terminal changed before /clear ({change}, then {why}); the handoff "
+                                       "note is left for manual recovery.") from None
+            log(f"cancellation window: {change} passed; the same chat is back with an empty prompt and no input")
+            raise Retryable(
+                f"The original chat's view changed during the cancellation window ({change}) and came back "
+                "unchanged, with no input.", "pre-clear",
+            )
         if time.monotonic() >= deadline:
-            return
+            return now
         time.sleep(POLL)
 
 
 def reconcile_clear(record, old_screen, turn, error):
-    """`hc keys /clear` failed: was it typed? Polls through Codex's redraw; only a provable answer continues."""
-    deadline = time.monotonic() + CLEAR_ECHO + 2.0
+    """`hc keys /clear` failed: was it typed? Polls through Codex's redraw; only a provable answer continues.
+    "Not typed" needs the old chat, unchanged for a second, after CLEAR_ECHO: the old frame may last that long."""
+    start = time.monotonic()
+    deadline = start + CLEAR_ECHO + 2.0
     unchanged_since = None
     while True:
         try:
             view = look(record)
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
-            view = None
+            view = False  # a failed observation: read again until the deadline
         if view is None:
-            raise RuntimeError(f"Could not tell whether /clear was typed ({error}); inspect the terminal.")
+            raise RuntimeError(f"The terminal no longer runs the original Codex in this worktree after /clear "
+                               f"was attempted ({error}); inspect it.")
+        if view is False:
+            unchanged_since = None
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"Could not tell whether /clear was typed ({error}); inspect the terminal.")
+            time.sleep(POLL)
+            continue
         status, now_turn, _, screen = view
         if prompt_state(screen, old_screen) == "fresh":
             log(f"/clear reconciled: a fresh chat is on screen after {error}")
             return {"turn": turn, "status": "idle", "reconciled": True}
-        if screen == old_screen and now_turn == turn and status in {"done", "idle"}:
+        if screen is not None and prompt_state(screen, old_screen) == "old screen" and now_turn == turn \
+                and status in {"done", "idle"}:
             unchanged_since = unchanged_since or time.monotonic()
-            if time.monotonic() - unchanged_since >= 1.0:
+            now = time.monotonic()
+            if now - unchanged_since >= 1.0 and now - start >= CLEAR_ECHO:
                 raise Retryable(f"/clear was not typed ({error}).", "pre-clear")
         else:
             unchanged_since = None
@@ -3258,13 +3410,30 @@ def reconcile_receipt(record, state, old_screen, send_turn, typed_at, history_ok
     continuation arrived. Only a continuation that provably never arrived may be sent again."""
     receipt = state.with_suffix(".received")
     deadline = time.monotonic() + RECONCILE_WAIT
-    while time.monotonic() < deadline:
+    view = failed = None
+    while True:
         if receipt.is_file():
             return True
         if stopped(state):
             raise RuntimeError("Handoff was cancelled after the continuation was sent.")
+        now = time.monotonic()
+        if now >= deadline - INPUT_SETTLE:
+            # The last seconds of the wait observe the terminal: a Herdr error or an incomplete read is read again.
+            try:
+                view, failed = look(record), None
+            except (subprocess.SubprocessError, ValueError, OSError) as error:
+                view, failed = None, error
+            if failed is None and (view is None or view[3] is not None):
+                break
+            if now >= deadline:
+                break
+            log("delivery check: the terminal read failed or was incomplete; reading it again")
         time.sleep(POLL)
-    view = look(record)
+    if receipt.is_file():
+        return True
+    if failed is not None:
+        raise RuntimeError(f"Could not read the terminal to confirm delivery ({type(failed).__name__}); the "
+                           "continuation was not sent again. Inspect the terminal.")
     if view is None:
         raise RuntimeError("The terminal changed hands after the continuation was sent; inspect it before retrying.")
     status, turn, _, screen = view
@@ -3290,7 +3459,11 @@ def reconcile_receipt(record, state, old_screen, send_turn, typed_at, history_ok
         )
     if receipt.is_file():
         return True
-    if (status == "idle" or (history_ok and status == "done")) and not draft and prompt_state(
+    # Absent only with the same guarded handoff and a fresh chat whose transcript shows nothing of it.
+    since = (read_ledger(state).get("clear") or {}).get("intent_at") or typed_at
+    unchanged = not stopped(state) and guard_armed(state, record) and not consent_revoked(state) \
+        and not goal_changed(record) and fresh_chat_turns(record, state, since) in {"none", "held"}
+    if unchanged and (status == "idle" or (history_ok and status == "done")) and not draft and prompt_state(
             screen, old_screen, history_ok) == "fresh":
         update_ledger(state, lambda data: data["sends"][-1].update(delivery_absent=True) if data["sends"] else None)
         raise Retryable(
@@ -3300,6 +3473,29 @@ def reconcile_receipt(record, state, old_screen, send_turn, typed_at, history_ok
         f"Continuation delivery could not be confirmed ({describe(view, old_screen, history_ok)}). Inspect the "
         "terminal before retrying."
     )
+
+
+def guarded(state):
+    """Whether a terminal guard points at this handoff (its switch may be running)."""
+    root = state.parent.parent
+    for path in root.glob("*.switch"):
+        try:
+            session, turn, _ = path.read_text(encoding="utf-8").split()
+            if store_for(root, session, turn) == state:
+                return True
+        except (OSError, ValueError):
+            continue
+    return False
+
+
+def close_unless_received(state, text):
+    """Close the handoff unless a chat already received it (then True): under the note lock, like the receipt,
+    so a late continuation meets either .closed or a receipt, never both."""
+    with open_lock(state.with_suffix(".note-lock")):
+        if state.with_suffix(".received").is_file():
+            return True
+        new_private_file(state.with_suffix(".closed"), text)
+        return False
 
 
 def switch_chat(state):
@@ -3314,14 +3510,37 @@ def switch_chat(state):
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 raise RuntimeError(f"Another handoff is switching terminal {terminal}.") from None
+            ended = [suffix for suffix in DONE if state.with_suffix(suffix).exists()]
+            if ended:
+                # Already delivered, cancelled or closed (a second launch, or a late one): nothing to switch.
+                log(f"handoff already ended ({', '.join(ended)}); nothing to switch")
+                failure = (None, True)
+                return
+            if guard_busy(state, record):
+                raise RuntimeError(f"Another pending handoff holds terminal {terminal}; this one was not switched.")
             switch_locked(record, state)
         except BaseException as error:
-            # Close before disarming, so a late continuation always meets .closed or the guard.
-            new_private_file(state.with_suffix(".closed"), f"{error}\n{goal_paused_line(state)}")
             contended = "Another handoff is switching" in str(error)
-            if not contended:
+            # Close before disarming, so a late continuation always meets .closed or the guard. Under the note
+            # lock, like the receipt: a continuation that was received first wins and the switch succeeded.
+            # A launch that lost the terminal lock cannot tell whose switch runs (the winner may not have armed its
+            # guard yet), so it changes nothing unless the guard names another pending handoff; every other failure
+            # closes this handoff unless it was received.
+            delivered = False if contended and not guard_busy(state, record) else close_unless_received(
+                state, f"{error}\n{goal_paused_line(state)}")
+            error.handoff_handled = True
+            if delivered:
+                log(f"Continuation received by {state.with_suffix('.received').read_text(encoding='utf-8').strip()} "
+                    f"after: {error}")
+                set_phase(state, "delivered")
+                if isinstance(error, Exception):
+                    return
+                raise  # an interrupt still ends the process, but a received handoff reports no failure
+            # Another handoff owns the terminal (lock or pending guard): no notice that could reach its chats.
+            quiet = contended or "Another pending handoff holds" in str(error)
+            if not quiet:
                 report_failure(state, record, error)
-            failure = (error, contended)
+            failure = (error, quiet)
             raise
         finally:
             if failure is None or not failure[1]:
@@ -3526,18 +3745,34 @@ def pre_clear(record, state, context):
     capture_manifest(record, state, into_note=first)
     held_base = held_seen(state)
     screen, turn = await_old_chat(record, state, start_turn, held_base, 12.0 if first else RETRY_IDLE_WAIT)
+    # Bind the switch to the first idle screen (a manual /clear or /new keeps the process, turn and empty prompt):
+    # a retry must find the same history and empty prompt, or one that a worker message held in this very chat
+    # explains, with the old chat still positively on screen.
+    identity = screen_identity(screen)
+    bound = context.get("source_view")
+    if bound and identity != bound["identity"] and not same_chat_after_hold(record, state, bound, identity):
+        raise RuntimeError("The original chat no longer shows the screen the handoff started from (a manual /clear "
+                           "or /new?); the handoff note is left for manual recovery.")
+    context["source_view"] = {"held": source_held(state, record), "identity": identity}
     set_stage(state, "old-idle")
     log(f"old chat idle at Herdr turn {turn}; holding {grace():g}s for cancellation")
     hold_for_cancel(record, state, screen, grace(), turn, held_base)
     if old_chat_turns(record, state)[0] not in {"same", "held"}:
         raise RuntimeError("A new turn started before /clear.")
-    hold_for_cancel(record, state, screen, 0, turn, held_base)  # final recheck immediately before /clear
+    # Final recheck immediately before /clear; its screen (status lines possibly redrawn) is the old chat's from here.
+    screen = hold_for_cancel(record, state, screen, 0, turn, held_base)
+    why = quiet_source(record, state, screen_identity(screen), turn)
+    if why == INCOMPLETE:
+        # Same process, worktree, Herdr turn, transcript and no input: only the read failed. Nothing was typed.
+        raise Retryable(f"Stopped before /clear: {why}.", "pre-clear")
+    if why:
+        raise RuntimeError(f"Stopped before /clear: {why}.")
     set_stage(state, "grace-held")
     intent = time.time()
     set_phase(state, "clearing", clear={"intent_at": intent, "turn": turn})
     try:
         cleared = hc("keys", "--json", terminal, "/", "c", "l", "e", "a", "r", "enter")
-    except (subprocess.SubprocessError, ValueError) as error:
+    except (subprocess.SubprocessError, ValueError, OSError) as error:
         cleared = reconcile_clear(record, screen, turn, f"{type(error).__name__}: {error}")
     log(f"/clear sent: {json.dumps(cleared)}")
     # hc keys waits for a quiet moment first; the chat must still be the one just checked.
@@ -3547,6 +3782,18 @@ def pre_clear(record, state, context):
     set_phase(state, "cleared", clear={"intent_at": intent, "typed_at": typed, "turn": turn, "result": cleared})
     set_stage(state, "cleared")
     context.update(old_screen=screen, cleared_turn=turn, typed_at=typed)
+
+
+def ready_view(record):
+    """look() at the fresh chat, read again for up to INPUT_SETTLE while Herdr reports the screen incomplete.
+    Nothing is sent meanwhile, and every check before the continuation runs on the view this returns."""
+    deadline = time.monotonic() + INPUT_SETTLE
+    while True:
+        view = look(record)
+        if view is None or view[3] is not None or time.monotonic() >= deadline:
+            return view
+        log("ready check: screen unreadable; reading it again")
+        time.sleep(POLL)
 
 
 def post_clear(record, state, context):
@@ -3571,14 +3818,18 @@ def post_clear(record, state, context):
     since = (ledger.get("clear") or {}).get("intent_at") or typed_at
     settled = await_fresh_chat(record, state, old_screen, cleared_turn, cache, rebased, held_base, history_ok, since)
     set_stage(state, "fresh-ready")
-    # Final recheck immediately before the continuation.
-    view = look(record)
+    # Final recheck immediately before the continuation; a read Herdr reports incomplete is read again, briefly.
+    view = ready_view(record)
     problem = fresh_chat_problem(view, state, record, old_screen, cleared_turn, False, cache, history_ok, since=since)
     if problem and not may_be_held(problem):
         raise RuntimeError(f"{problem} just before the continuation ({describe(view, old_screen, history_ok)}).")
     ready = view is not None and (view[0] == "idle" or (history_ok and view[0] == "done"))
     if cache.get("turns") == "pending":
         problem = problem or "A prompt is starting in the fresh chat"
+    if not problem and ready and view[1:] != settled and view[1:3] == settled[:2] \
+            and screen_identity(view[3]) is not None and screen_identity(view[3]) == screen_identity(settled[2]):
+        log("ready check: only the status lines beneath the empty prompt redrew; not a change")
+        settled = view[1:]
     if problem or not ready or view[1:] != settled:
         settle_change(state, record, held_base, "post-clear", (
             f"{problem or 'The fresh chat changed'} just before the continuation "
@@ -3762,6 +4013,8 @@ def prompt_hook(payload, root, terminal):
     with open_lock(state.with_suffix(".note-lock")):
         if state.with_suffix(".received").exists():
             return {"decision": "block", "reason": "This handoff has already been delivered."}
+        if state.with_suffix(".cancelled").exists() or state.with_suffix(".closed").exists():
+            return {"decision": "block", "reason": "This handoff stopped before its continuation arrived." + manual}
         if legacy:
             # Everything the restore needs exists before the receipt tells the 0.5.0 switch it arrived.
             try:
@@ -3771,13 +4024,21 @@ def prompt_hook(payload, root, terminal):
                     f"The handoff from version 0.5.0 could not be prepared in this chat ({type(error).__name__}: "
                     f"{error}), so it was not run." + manual
                 )}
+        else:
+            # The receiving chat's records exist before the receipt says it arrived.
+            try:
+                destination_files(state, folder, source, turn, transfer)
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                return {"decision": "block", "reason": (
+                    f"This chat's restore records could not be written ({type(error).__name__}: {error}), so the "
+                    "handoff was not run." + manual
+                )}
         if not new_private_file(state.with_suffix(".received"), destination + "\n"):
             return {"decision": "block", "reason": "This handoff has already been delivered."}
         disarm_guard(state, record)
     set_stage(state, "delivered", chat=destination, held=held_count(state), **({"legacy": LEGACY_FROM} if legacy else {}))
     # The receiving turn is checked like any other; its headroom is measured from this chat's first
     # request (baseline), so a note that starts past the threshold cannot hand off again at once.
-    destination_files(state, folder, source, turn, transfer)
     if not transfer:
         if legacy:  # the 0.5.0 text does not mention the checklist the plugin added to the note (no token here)
             return {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": (
@@ -4324,8 +4585,12 @@ if __name__ == "__main__":
     except (OSError, ValueError, TypeError, KeyError, RuntimeError, subprocess.SubprocessError) as error:
         print(f"Codex Context Handoff: {error}", file=sys.stderr)
         if sys.argv[1:2] == ["--switch"]:
-            try:
-                new_private_file(Path(sys.argv[2]).with_suffix(".closed"), f"{error}\n")
-            except OSError:
-                pass
+            # switch_chat closes (or keeps a received handoff) itself; only a failure before it could is closed here.
+            # Never while a guard points at it: its switch may be running.
+            if not getattr(error, "handoff_handled", False):
+                try:
+                    if not guarded(Path(sys.argv[2])):
+                        close_unless_received(Path(sys.argv[2]), f"{error}\n")
+                except (OSError, ValueError):
+                    pass
             sys.exit(1)

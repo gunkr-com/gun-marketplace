@@ -6,7 +6,10 @@ and `read_screen` patched); nothing here talks to a real Herdr core, Codex home 
 
 import json
 import os
+import shlex
 import shutil
+import subprocess
+import sys
 import sqlite3
 import unittest
 from pathlib import Path
@@ -14,7 +17,7 @@ from unittest.mock import patch
 
 import test_context_handoff
 from test_context_handoff import (
-    FRESH, OLD, OBJECTIVE, FakeClock, event, exec_call, exec_output, goal_line, handoff, hook_prompt, steer, usage,
+    FRESH, OLD, REPLIED, OBJECTIVE, FakeClock, event, exec_call, exec_output, goal_line, handoff, hook_prompt, steer, usage,
 )
 
 # Shared helpers only: the class itself is not bound here, so its tests run once, in their own module.
@@ -297,10 +300,11 @@ class FooterTests(Base):
         for screen in (wrapped_old, wrapped_fresh, deeper):
             self.assertEqual(handoff.footer_prompt(screen)[0], handoff.PLACEHOLDER)
             self.assertEqual(handoff.composer_text(screen), "")
-            with patch.object(handoff, "hc", return_value={"complete": True, "text": screen}):
-                self.assertEqual(handoff.read_composer("t1"), screen)
+            self.assertEqual(handoff.screen_identity(screen)[-1], handoff.PLACEHOLDER)
         self.assertEqual(handoff.prompt_state(wrapped_fresh, OLD), "fresh")
-        self.assertEqual(handoff.prompt_state(wrapped_old, OLD), "old history")
+        # The old chat with only its status lines wrapped differently is still the old chat.
+        self.assertEqual(handoff.prompt_state(wrapped_old, OLD), "old screen")
+        self.assertEqual(handoff.prompt_state(wrapped_old, FRESH), "old history")
         self.assertEqual(self.fresh_wait((0, "working", 5, wrapped_fresh), (20, "idle", 6, wrapped_fresh))[0], 6)
 
     def test_wrapped_footer_does_not_hide_drafts_transcripts_or_dialogs(self):
@@ -321,8 +325,7 @@ class FooterTests(Base):
         for name, screen in not_empty.items():
             with self.subTest(name):
                 self.assertNotEqual(handoff.composer_text(screen), "")
-                with patch.object(handoff, "hc", return_value={"complete": True, "text": screen}):
-                    self.assertIsNone(handoff.read_composer("t1"))
+                self.assertIsNone(handoff.screen_identity(screen))
                 self.assertNotEqual(handoff.prompt_state(screen, OLD), "fresh")
         # A blank line made of spaces beneath the placeholder is still the status gap.
         spaced = "› Ask Codex to do anything\n   \n  gpt-5.5 · ~/Documents/Long Folder/My\n  Drive/x\n  ? for shortcuts"
@@ -1673,6 +1676,438 @@ class CoreReviewClassifierTests(ClassifierTests):
         self.assertTrue((folder / ".goal-restore").exists())
         self.assertFalse((folder / ".restore-unconfirmed").exists())
         self.assertFalse((folder / ".goal-mismatch").exists())
+
+
+
+@own_tests_only
+class SwitchReconcileTests(SwitchTests):
+    """0.6.5: a bad observation in the cancellation window, a late receipt and re-entry, against the whole switch."""
+
+    def setUp(self):
+        SwitchTests.setUp(self)
+        # As in the live incident: a verified worker report was steered into the handoff turn before it ended.
+        self.transcript.write_text("")
+        self.write_events(self.meta, event("task_started", turn_id="turn"), *report_rows(),
+                          event("token_count", info=usage(41)), event("task_complete", turn_id="turn"))
+        self.bad_reads = 0
+        read = self.term.read
+        def flaky(terminal):
+            if self.bad_reads:
+                self.bad_reads -= 1
+                return None  # Herdr answered, but reported the read incomplete
+            return read(terminal)
+        self.term.read = flaky
+
+    def continuations(self):
+        return [s for s in self.sends if s.startswith("Codex Context Handoff:")]
+
+    def assert_delivered_once(self, attempts):
+        self.assertEqual(self.state.with_suffix(".received").read_text(), "fresh\n")
+        self.assertEqual(len(self.keys), 1)
+        self.assertEqual(len(self.continuations()), 1)
+        self.assertEqual([a["kind"] for a in self.ledger()["attempts"]], attempts)
+        self.assertFalse(self.state.with_suffix(".closed").exists())
+        self.assertFalse(any(s.startswith("Codex Context Handoff notice") for s in self.sends))
+
+    def assert_final_before_clear(self, pattern):
+        with self.assertRaisesRegex(RuntimeError, pattern):
+            self.run_switch()
+        self.assertEqual(self.keys, [])
+        self.assertEqual(self.continuations(), [])
+        self.assertEqual(len(self.ledger()["attempts"]), 1)
+        self.assertFalse(self.state.with_suffix(".received").exists())
+
+    def test_one_incomplete_read_in_the_grace_window_is_retried_and_delivered(self):
+        self.clock.at(1.2, lambda: setattr(self, "bad_reads", 1))
+        self.run_switch()
+        self.assert_delivered_once(["request", "switch"])
+        first = self.ledger()["attempts"][0]
+        self.assertEqual(first["outcome"], "retry")
+        self.assertIn("(screen unreadable) and came back unchanged", first["reason"])
+        self.assertEqual(self.ledger()["attempts"][1]["phase"], "pre-clear")
+
+    def test_a_status_line_redraw_is_not_a_change(self):
+        self.clock.at(1.2, lambda: self.term.set(screen=OLD.replace("? for shortcuts", "42% context left")))
+        self.run_switch()
+        self.assert_delivered_once(["request"])
+
+    def test_a_status_blip_that_comes_back_at_the_same_herdr_turn_is_retried(self):
+        self.clock.at(1.2, lambda: self.term.set(status="unknown"))
+        self.clock.at(1.6, lambda: self.term.set(status="done"))
+        self.run_switch()
+        self.assert_delivered_once(["request", "switch"])
+
+    def test_a_moved_herdr_turn_or_other_history_is_final_even_when_it_comes_back(self):
+        # Herdr's turn moves only when the status left working: something ran, so nothing re-baselines on it.
+        for change, back, why in (({"status": "working"}, {"status": "done", "turn": 6}, "status working"),
+                                  ({"turn": 6}, {}, "Herdr turn"),
+                                  ({"screen": REPLIED}, {"screen": OLD}, "chat history")):
+            with self.subTest(why):
+                self.clock.at(1.2, lambda: self.term.set(**change))
+                self.clock.at(1.6, lambda: self.term.set(**back))
+                self.assert_final_before_clear(why)
+                self.assertTrue(handoff.read_ledger(self.state)["stages"].get("old-idle"))
+                shutil.rmtree(self.root / "session")
+                self.setUp_again()
+                self.term.set(screen=OLD, status="done", turn=5)
+
+    def test_a_manual_clear_or_new_in_the_grace_window_is_final(self):
+        # Same process, worktree, Herdr turn and an empty prompt, no new turn in the source rollout: only the
+        # history shows that the person cleared the chat.
+        self.clock.at(1.2, lambda: self.term.set(screen=FRESH, status="idle"))
+        self.assert_final_before_clear(r"changed before /clear \(chat history\)")
+        self.assertTrue((self.root / "session" / ".switch-failed").is_file())
+
+    def test_a_draft_stays_final_even_when_erased_or_with_a_status_blip(self):
+        self.clock.at(1.2, lambda: self.term.set(screen=OLD.replace("› Ask Codex to do anything", "› wait"),
+                                                 status="working"))
+        self.clock.at(1.4, lambda: self.term.set(screen=OLD, status="done"))
+        self.assert_final_before_clear(r"changed before /clear \(text in the composer\)")
+
+    def test_a_bad_read_with_a_cancel_input_or_goal_change_is_never_retried(self):
+        cases = {
+            "cancelled": lambda: self.deliver("wait, not yet", session="session"),
+            "input arrived": lambda: self.append(event("item_completed", item={
+                "type": "UserMessage", "content": [{"type": "text", "text": "keep going here"}]})),
+        }
+        for why, act in cases.items():
+            with self.subTest(why):
+                self.clock.at(1.2, lambda: (setattr(self, "bad_reads", 1), act()))
+                self.assert_final_before_clear(why)
+                shutil.rmtree(self.root / "session")
+                self.setUp_again()
+        changed = []
+        self.clock.at(1.2, lambda: (setattr(self, "bad_reads", 1), changed.append(1)))
+        with patch.object(handoff, "goal_changed", side_effect=lambda r: "a Goal appeared" if changed else None):
+            self.assert_final_before_clear("a Goal appeared")
+
+    def append(self, *rows):
+        with open(self.transcript, "a", encoding="utf-8") as stream:
+            stream.writelines(json.dumps(row) + "\n" for row in rows)
+
+    def test_a_worker_held_in_another_chat_never_vouches_for_the_source(self):
+        # The person cleared the chat by hand; a worker message then went to the new chat and was held there.
+        def cleared_then_worker():
+            self.term.set(screen=HELD_FRESH, status="done", turn=6)
+            self.assertEqual(self.deliver(REPORT_TEXT, session="other")["decision"], "block")
+        self.clock.at(1.2, cleared_then_worker)
+        with self.assertRaisesRegex(RuntimeError, "no longer shows the screen the handoff started from"):
+            self.run_switch()
+        self.assertEqual(self.keys, [])
+        self.assertEqual(self.continuations(), [])
+
+    def test_a_worker_held_in_the_source_still_retries_with_the_old_chat_on_screen(self):
+        self.clock.at(1.2, lambda: (self.deliver(REPORT_TEXT, session="session"),
+                                    self.term.set(screen=HELD_OLD, turn=6)))
+        self.run_switch()
+        self.assert_delivered_once(["request", "switch"])
+
+    def test_the_final_recheck_before_clear_needs_the_expected_herdr_turn(self):
+        record = dict(self.record)
+        self.term.set(status="idle")
+        identity = handoff.screen_identity(OLD)
+        with patch.object(handoff, "terminal_info", self.term.info), patch.object(handoff, "read_screen", self.term.read):
+            self.assertIsNone(handoff.quiet_source(record, self.state, identity, 5))
+            self.term.set(turn=6)
+            self.assertEqual(handoff.quiet_source(record, self.state, identity, 5), "Herdr's turn counter moved")
+            self.assertIsNone(handoff.quiet_source(record, self.state, identity))
+            self.term.set(screen=FRESH)
+            self.assertIn("not the held one", handoff.quiet_source(record, self.state, identity))
+
+    def test_an_incomplete_read_at_the_ready_check_is_read_again(self):
+        stage = handoff.set_stage
+        def bad_read_at_ready(state, name, **info):
+            if name == "fresh-ready":
+                self.bad_reads = 2
+            return stage(state, name, **info)
+        with patch.object(handoff, "set_stage", side_effect=bad_read_at_ready):
+            self.run_switch()
+        self.assert_delivered_once(["request"])
+
+    def test_a_lost_send_acknowledgement_of_a_delivered_continuation_is_success(self):
+        def delivered_but_lost(text):
+            self.delivered = self.deliver(text)
+            raise handoff.subprocess.TimeoutExpired("hc", 8)
+        self.on_send = delivered_but_lost
+        self.run_switch()
+        self.assert_delivered_once(["request"])
+
+    def test_a_receipt_that_lands_as_the_switch_gives_up_wins(self):
+        def late(record, state, *rest):
+            self.deliver(handoff.continuation(record, state))
+            raise RuntimeError("Continuation delivery could not be confirmed, but it may have arrived.")
+        self.on_send = lambda text: {"started": True, "status": "idle", "turn": self.term.turn}
+        with patch.object(handoff, "reconcile_receipt", side_effect=late):
+            self.run_switch()
+        self.assert_delivered_once(["request"])
+        self.assertEqual(self.ledger()["phase"], "delivered")
+        self.assertFalse((self.root / "session" / ".switch-failed").exists())
+        self.assertFalse((self.root / "t1.notice").exists())
+
+    def test_a_continuation_after_the_close_is_refused(self):
+        def closed_first(record, state, *rest):
+            raise RuntimeError("Continuation delivery could not be confirmed.")
+        self.on_send = lambda text: {"started": True, "status": "idle", "turn": self.term.turn}
+        with patch.object(handoff, "reconcile_receipt", side_effect=closed_first):
+            with self.assertRaises(RuntimeError):
+                self.run_switch()
+        result = self.deliver(handoff.continuation(self.record, self.state))
+        self.assertEqual(result["decision"], "block")
+        self.assertFalse(self.state.with_suffix(".received").exists())
+        self.assertFalse((self.root / "fresh" / ".received-from").exists())
+
+    def test_a_temporary_herdr_error_in_the_delivery_check_is_read_again(self):
+        info = self.term.info
+        errors = []
+        def failing(*args, **kwargs):
+            if errors:
+                errors.pop()
+                raise handoff.subprocess.TimeoutExpired("hc", 3)
+            return info(*args, **kwargs)
+        def lost(text):
+            self.on_send = None  # nothing arrived; the second send is delivered
+            self.clock.at(handoff.RECONCILE_WAIT + handoff.RECEIPT_WAIT - 1.5, lambda: errors.append(1))
+            return {"started": True, "status": "idle", "turn": self.term.turn}
+        self.on_send = lost
+        self.term.info = failing
+        self.run_switch()
+        self.assertEqual(len(self.continuations()), 2)  # proven absent after the re-read, then sent once more
+        self.assertEqual(self.state.with_suffix(".received").read_text(), "fresh\n")
+        self.assertEqual(len(self.keys), 1)
+
+    def test_an_unreadable_delivery_check_never_sends_again(self):
+        def lost(text):
+            self.clock.at(handoff.RECEIPT_WAIT + 1.0, lambda: setattr(self, "bad_reads", 1000))
+            return {"started": True, "status": "idle", "turn": self.term.turn}
+        self.on_send = lost
+        with self.assertRaisesRegex(RuntimeError, "could not be confirmed|Could not read"):
+            self.run_switch()
+        self.assertEqual(len(self.continuations()), 1)
+
+    def test_a_delivered_closed_or_cancelled_handoff_is_never_switched_again(self):
+        self.run_switch()
+        keys, sends = len(self.keys), len(self.sends)
+        handoff.arm_guard(self.state, self.record)
+        self.run_switch()  # a second launch of the same handoff
+        self.assertEqual((len(self.keys), len(self.sends)), (keys, sends))
+        self.assertTrue(handoff.guard_armed(self.state, self.record))  # left as it was: not this launch's
+
+    def test_another_pending_handoff_on_the_terminal_is_not_clobbered(self):
+        other = handoff.store_for(self.root, "other", "turn")
+        other.parent.mkdir()
+        other_record = dict(self.record, session="other", nonce="b" * 24)
+        other.write_text(json.dumps(other_record))
+        handoff.arm_guard(other, other_record)
+        with self.assertRaisesRegex(RuntimeError, "Another pending handoff holds terminal t1"):
+            self.run_switch()
+        self.assertTrue(handoff.guard_armed(other, other_record))
+        self.assertEqual(self.keys, [])
+        self.assertIn("not switched", self.state.with_suffix(".closed").read_text())  # its own state only
+        self.assertFalse(other.with_suffix(".closed").exists())
+        self.assertFalse((self.root / "t1.notice").exists())
+
+    def test_a_launch_that_loses_the_terminal_lock_changes_nothing(self):
+        # The winner may hold the lock before arming its guard: the loser can't tell whose switch runs.
+        import fcntl
+        for armed in (True, False):
+            with self.subTest(armed=armed):
+                if not armed:
+                    handoff.disarm_guard(self.state, self.record)
+                with open(self.root / "t1.lock", "w") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    with self.assertRaisesRegex(RuntimeError, "Another handoff is switching"):
+                        self.run_switch()
+                self.assertFalse(self.state.with_suffix(".closed").exists())
+                self.assertEqual(handoff.guard_armed(self.state, self.record), armed)
+                self.assertFalse((self.root / "t1.notice").exists())
+                self.assertEqual(self.keys, [])
+
+    def test_an_incomplete_read_in_the_final_check_before_clear_is_retried(self):
+        quiet, armed = handoff.quiet_source, []
+        def final_check(record, state, identity, turn=None):
+            if turn is not None and not armed:
+                armed.append(1)
+                self.bad_reads = 1  # only the screen read of the final check fails
+            return quiet(record, state, identity, turn)
+        with patch.object(handoff, "quiet_source", side_effect=final_check):
+            self.run_switch()
+        self.assert_delivered_once(["request", "switch"])
+        self.assertIn(handoff.INCOMPLETE, self.ledger()["attempts"][0]["reason"])
+
+    def test_reconcile_clear_reads_again_after_a_failed_look_but_stops_when_codex_is_gone(self):
+        views = iter([handoff.subprocess.TimeoutExpired("hc", 8), ("idle", 5, 0, FRESH)])
+        def look(record):
+            view = next(views)
+            if isinstance(view, Exception):
+                raise view
+            return view
+        with patch.object(handoff, "look", side_effect=look), \
+                patch.object(handoff.time, "monotonic", self.clock.monotonic), \
+                patch.object(handoff.time, "sleep", self.clock.sleep):
+            self.assertTrue(handoff.reconcile_clear(self.record, OLD, 5, "OSError")["reconciled"])
+            with patch.object(handoff, "look", return_value=None):
+                with self.assertRaisesRegex(RuntimeError, "no longer runs the original Codex"):
+                    handoff.reconcile_clear(self.record, OLD, 5, "OSError")
+            with patch.object(handoff, "look", side_effect=OSError("hc missing")):
+                with self.assertRaisesRegex(RuntimeError, "Could not tell whether /clear was typed"):
+                    handoff.reconcile_clear(self.record, OLD, 5, "OSError")
+            # Only the old chat (its status lines redrawn), unchanged for a second, proves /clear was not typed.
+            redrawn = OLD.replace("? for shortcuts", "42% context left")
+            with patch.object(handoff, "look", return_value=("done", 5, 0, redrawn)):
+                with self.assertRaisesRegex(handoff.Retryable, "/clear was not typed"):
+                    handoff.reconcile_clear(self.record, OLD, 5, "OSError")
+
+    def test_a_lost_clear_reply_with_a_failed_look_is_retried_only_after_the_echo(self):
+        calls, retried_at = [], []
+        info = self.term.info
+        fail = []
+        def flaky_info(*args, **kwargs):
+            if fail:
+                fail.pop()
+                raise handoff.subprocess.TimeoutExpired("hc", 3)
+            return info(*args, **kwargs)
+        self.term.info = flaky_info
+        def keys():
+            calls.append(self.clock.now)
+            if len(calls) == 1:
+                fail.append(1)  # the first observation after the lost reply fails too
+                raise handoff.subprocess.TimeoutExpired("hc", 8)  # nothing was typed
+            self.term.set(screen=FRESH, status="working")
+            self.clock.at(1, lambda: self.term.set(status="idle", turn=6))
+            return {"turn": 5, "status": "done"}
+        self.on_keys = keys
+        self.run_switch()
+        self.assertEqual(len(calls), 2)
+        self.assertGreaterEqual(calls[1] - calls[0], handoff.CLEAR_ECHO)  # no negative proof inside the echo
+        self.assertEqual(self.state.with_suffix(".received").read_text(), "fresh\n")
+        self.assertEqual(len(self.continuations()), 1)
+        self.assertEqual([a["kind"] for a in self.ledger()["attempts"]], ["request", "switch"])
+        self.assertIn("/clear was not typed", self.ledger()["attempts"][0]["reason"])
+
+    def test_a_lost_clear_reply_with_a_slow_redraw_never_types_clear_twice(self):
+        calls = []
+        def keys():
+            calls.append(1)
+            # Typed, but the reply was lost and the old frame stays for 2.5 s before the fresh chat draws.
+            self.clock.at(2.5, lambda: self.term.set(screen=FRESH, status="working"))
+            self.clock.at(3.5, lambda: self.term.set(status="idle", turn=6))
+            raise handoff.subprocess.TimeoutExpired("hc", 8)
+        self.on_keys = keys
+        self.run_switch()
+        self.assertEqual(len(calls), 1)
+        self.assert_delivered_once(["request"])
+
+    def test_an_os_error_typing_clear_is_reconciled_and_never_typed_twice(self):
+        calls = []
+        def keys():
+            calls.append(1)
+            self.term.set(screen=FRESH, status="working")
+            self.clock.at(1, lambda: self.term.set(status="idle", turn=6))
+            raise OSError("hc: broken pipe")  # typed, but the answer was lost
+        self.on_keys = keys
+        self.run_switch()
+        self.assertEqual(len(calls), 1)
+        self.assert_delivered_once(["request"])
+
+    def test_destination_records_come_before_the_receipt(self):
+        with patch.object(handoff, "destination_files", side_effect=OSError("disk full")):
+            result = self.deliver(handoff.continuation(self.record, self.state))
+        self.assertEqual(result["decision"], "block")
+        self.assertIn("restore records could not be written", result["reason"])
+        self.assertFalse(self.state.with_suffix(".received").exists())
+        self.assertEqual(self.deliver(handoff.continuation(self.record, self.state)), {})
+        self.assertEqual((self.root / "fresh" / ".received-from").read_text(), "session turn\n")
+        self.assertEqual(self.state.with_suffix(".received").read_text(), "fresh\n")
+
+
+
+class SwitchEntryTests(Base):
+    """The real `--switch` entry (a separate process, as capture() launches it) with a failing `hc` shim."""
+
+    SCRIPT = Path(__file__).resolve().parents[1] / "hooks" / "context_handoff.py"
+
+    def setUp(self):
+        Base.setUp(self)
+        self.write_events(self.meta, event("task_started", turn_id="turn"), event("task_complete", turn_id="turn"))
+        self.state = handoff.store_for(self.root, "session", "turn")
+        self.state.parent.mkdir(exist_ok=True)
+        self.record = {"session": "session", "turn": "turn", "cwd": str(self.root), "terminal": "t1", "pid": 123,
+                       "transcript": str(self.transcript), "nonce": "a" * 24, "usage": 41.0, "offset": 0}
+        self.state.write_text(json.dumps(self.record))
+        self.state.with_suffix(".md").write_text("note\n")
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+
+    def shim(self, body):
+        path = self.bin / "hc"
+        path.write_text("#!/bin/sh\n" + body + "\nexit 1\n")
+        path.chmod(0o755)
+
+    def switch(self):
+        env = dict(os.environ, PATH=f"{self.bin}{os.pathsep}{os.environ.get('PATH', '')}")
+        return subprocess.run([sys.executable, str(self.SCRIPT), "--switch", str(self.state)], env=env,
+                              capture_output=True, text=True, timeout=60)
+
+    def test_a_receipt_that_lands_while_herdr_fails_wins_at_the_real_entry(self):
+        # Every hc call fails; the first one also stands for the continuation reaching the fresh chat.
+        self.shim(f"[ -e {shlex.quote(str(self.state.with_suffix('.received')))} ] || "
+                  f"printf 'fresh\\n' > {shlex.quote(str(self.state.with_suffix('.received')))}")
+        result = self.switch()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Continuation received by fresh after", result.stdout)
+        self.assertFalse(self.state.with_suffix(".closed").exists())
+        self.assertFalse((self.root / "t1.notice").exists())
+        self.assertEqual(handoff.read_ledger(self.state)["phase"], "delivered")
+
+    def test_herdr_failing_without_a_receipt_closes_once_at_the_real_entry(self):
+        self.shim("")
+        result = self.switch()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("All 3 attempts are used", self.state.with_suffix(".closed").read_text())
+        self.assertTrue((self.root / "t1.notice").is_file())
+        self.assertFalse((self.root / "t1.switch").exists())
+
+    def test_an_early_failure_never_closes_a_received_or_guarded_handoff(self):
+        self.shim("")
+        self.state.write_text("{not json")  # fails before switch_chat can handle anything
+        handoff.arm_guard(self.state, self.record)
+        self.assertEqual(self.switch().returncode, 1)
+        self.assertFalse(self.state.with_suffix(".closed").exists())  # a guard points at it: may be running
+        handoff.disarm_guard(self.state, self.record)
+        self.state.with_suffix(".received").write_text("fresh\n")
+        self.assertEqual(self.switch().returncode, 1)
+        self.assertFalse(self.state.with_suffix(".closed").exists())  # received
+        self.state.with_suffix(".received").unlink()
+        self.assertEqual(self.switch().returncode, 1)
+        self.assertTrue(self.state.with_suffix(".closed").is_file())
+
+    def test_a_launch_that_loses_the_terminal_lock_changes_nothing_at_the_real_entry(self):
+        import fcntl
+        self.shim("echo called >> " + shlex.quote(str(self.root / "calls")))
+        for armed in (True, False):
+            with self.subTest(armed=armed):
+                if armed:
+                    handoff.arm_guard(self.state, self.record)
+                else:
+                    handoff.disarm_guard(self.state, self.record)
+                with open(self.root / "t1.lock", "w") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX)  # another launcher holds the terminal lock
+                    result = self.switch()
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("Another handoff is switching terminal t1", result.stderr)
+                self.assertFalse(self.state.with_suffix(".closed").exists())
+                self.assertFalse((self.root / "t1.notice").exists())
+                self.assertEqual(handoff.guard_armed(self.state, self.record), armed)
+        self.assertFalse((self.root / "calls").exists())
+
+    def test_an_ended_handoff_is_not_switched_at_the_real_entry(self):
+        self.shim("echo called >> " + shlex.quote(str(self.root / "calls")))
+        for suffix in (".received", ".cancelled", ".closed"):
+            with self.subTest(suffix):
+                self.state.with_suffix(suffix).write_text("x\n")
+                self.assertEqual(self.switch().returncode, 0)
+                self.state.with_suffix(suffix).unlink()
+        self.assertFalse((self.root / "calls").exists())
 
 
 own_tests_only(BlockedTurnTests)  # its SwitchTests fixtures, not SwitchTests' tests a second time
