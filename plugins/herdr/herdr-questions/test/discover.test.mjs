@@ -43,8 +43,8 @@ test("Restart Manager distinguishes synthetic files held by two different proces
     await once(child.stdout, "data");
     const r = openRollouts([process.pid, child.pid], { sessionsRoot: dir });
     assert.equal(r.ok, true);
-    assert.deepEqual(r.map.get(process.pid), [a]);
-    assert.deepEqual(r.map.get(child.pid), [b]);
+    assert.deepEqual(r.map.get(process.pid), [fs.realpathSync.native(a)]);
+    assert.deepEqual(r.map.get(child.pid), [fs.realpathSync.native(b)]);
     const missing = openRollouts([process.pid], { sessionsRoot: path.join(dir, "missing") });
     assert.equal(missing.ok, false);
     assert.deepEqual(missing.map.get(process.pid), []);
@@ -72,7 +72,7 @@ test("Windows shell discovers an open rollout held by its Codex child", { skip: 
     await once(child.stdout, "data");
     const r = openRollouts([process.pid], { sessionsRoot: dir, codexTrees: true });
     assert.equal(r.ok, true);
-    assert.deepEqual(r.map.get(process.pid), [file]);
+    assert.deepEqual(r.map.get(process.pid), [fs.realpathSync.native(file)]);
   } finally {
     if (child.exitCode === null) {
       const closed = once(child, "exit");

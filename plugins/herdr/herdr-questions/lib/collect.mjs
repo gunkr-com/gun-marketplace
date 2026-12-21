@@ -159,9 +159,20 @@ export function expirePending(state, now = Date.now(), limits = LIMITS) {
 export function collect(state, found, { now = Date.now(), limits = LIMITS, sessionsRoot = null } = {}) {
   const info = { added: 0, answered: 0, read: 0, ok: found.ok };
   const openBy = new Map();
+  let root = sessionsRoot && path.resolve(sessionsRoot);
+  if (root && process.platform === "win32") {
+    try { root = fs.realpathSync.native(root); } catch {}
+  }
   if (found.ok) {
     for (const t of found.terminals) for (const r of t.rollouts) {
-      if (sessionsRoot && !path.resolve(r).startsWith(path.resolve(sessionsRoot) + path.sep)) continue;
+      if (root) {
+        let candidate = path.resolve(r);
+        if (process.platform === "win32") {
+          try { candidate = fs.realpathSync.native(candidate); } catch { continue; }
+        }
+        const relative = path.relative(root, candidate);
+        if (!relative || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) continue;
+      }
       if (!openBy.has(r)) openBy.set(r, []);
       openBy.get(r).push(t.terminal);
     }

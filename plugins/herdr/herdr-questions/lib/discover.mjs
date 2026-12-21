@@ -57,10 +57,14 @@ export function openRollouts(pids, { platform = process.platform, lsof = "lsof",
   const out = new Map(pids.map((p) => [p, []]));
   if (!pids.length) return { map: out, ok: true };
   if (platform === "win32") {
+    // Resolve the actual directory before enumeration (e.g. an 8.3 profile
+    // alias or junction in CODEX_HOME). Keep rollout keys stable across polls.
+    let rootPath;
+    try { rootPath = fs.realpathSync.native(sessionsRoot); } catch { return { map: out, ok: false }; }
     const root = env.SystemRoot || env.WINDIR;
     const powershell = root ? path.join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe") : "powershell.exe";
     const helper = fileURLToPath(new URL("./windows-rollouts.ps1", import.meta.url));
-    const r = spawnSync(powershell, ["-NoProfile", "-NonInteractive", "-File", helper, "-SessionRoot", sessionsRoot, "-ProcessIds", pids.join(","), ...(codexTrees ? ["-CodexTrees"] : [])], {
+    const r = spawnSync(powershell, ["-NoProfile", "-NonInteractive", "-File", helper, "-SessionRoot", rootPath, "-ProcessIds", pids.join(","), ...(codexTrees ? ["-CodexTrees"] : [])], {
       encoding: "utf8", env, timeout: 25_000, windowsHide: true, maxBuffer: 16 * 1024 * 1024,
     });
     if (r.error || r.status !== 0) return { map: out, ok: false };
