@@ -34,7 +34,7 @@ export default class QuestionsBadge extends View {
     if (this.busy) return;
     this.busy = true;
     try {
-      const r = await exec(NODE, [CLI, "count"], { timeout: 60_000 });
+      const r = await exec(NODE, [CLI, "count"], { timeout: 100_000 });
       if (r.code === 0) {
         const c = JSON.parse(r.stdout);
         if (c?.schema === 1) { this.count = c; setShared(SHARED_KEY, { open: c.open, oldest_at: c.oldest_at, pending: c.pending, failed: c.failed, discovery: c.discovery, generated_at: c.generated_at }); }

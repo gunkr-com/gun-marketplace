@@ -20,7 +20,7 @@ if (hrd) {
 let counts = null;
 const cli = path.join(P.home, "bin", "herdr-questions.mjs");
 if (fs.existsSync(cli)) {
-  const r = spawnSync(info.node || process.execPath, [cli, "count"], { encoding: "utf8", timeout: 60_000 });
+  const r = spawnSync(info.node || process.execPath, [cli, "count"], { encoding: "utf8", timeout: 100_000 });
   try { counts = JSON.parse(r.stdout); } catch {}
 }
 const out = {
@@ -32,6 +32,7 @@ const out = {
   layouts: Object.fromEntries(Object.keys(info.layouts ?? {}).map((n) => [n, { exists: fs.existsSync(layoutFile(P, n)), shows: shows(n) }])),
   other_layouts: layoutNames(P).filter((n) => !(n in (info.layouts ?? {})) && shows(n)),
   questions: counts ? { open: counts.open, pending: counts.pending, failed: counts.failed, discovery: counts.discovery } : null,
+  remote_sources: counts?.remote_sources ?? [],
   herdr_errors: errors,
 };
 if (process.argv.includes("--json")) process.stdout.write(JSON.stringify(out, null, 2) + "\n");

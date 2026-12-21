@@ -1,10 +1,10 @@
 {
   "name": "herdr-questions",
-  "version": "0.1.0",
+  "version": "0.1.2",
   "private": true,
   "type": "module",
   "license": "MIT",
-  "description": "A Herdr badge and dialog for open Codex questions, answered straight into the session that asked",
+  "description": "A Herdr badge and dialog for local and remote Codex questions on macOS, Linux and Windows",
   "engines": {
     "node": ">=22"
   },

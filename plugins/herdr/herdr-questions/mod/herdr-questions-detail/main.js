@@ -53,7 +53,7 @@ export default class QuestionsDetail extends View {
     this.inFlight = true;
     const seq = ++this.loadSeq;
     try {
-      const r = await exec(NODE, [CLI, "snapshot"], { timeout: 60_000 });
+      const r = await exec(NODE, [CLI, "snapshot"], { timeout: 100_000 });
       const s = r.code === 0 ? JSON.parse(r.stdout) : null;
       if (s?.schema === 1 && seq === this.loadSeq && (!this.snap || s.generated_at >= this.snap.generated_at)) this.snap = s;
     } catch {}
@@ -77,7 +77,7 @@ export default class QuestionsDetail extends View {
 
   async cli(args) {
     try {
-      const r = await exec(NODE, [CLI, ...args], { timeout: 175_000 });
+      const r = await exec(NODE, [CLI, ...args], { timeout: 255_000 });
       return r.code === 0 ? JSON.parse(r.stdout) : null;
     } catch { return null; }
   }

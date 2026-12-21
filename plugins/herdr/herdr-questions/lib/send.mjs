@@ -35,6 +35,7 @@ export function locate(q, found, files, mtimeOf = (f) => files[f]?.mtime) {
   const meta = files[q.rollout]?.thread_id;
   if (q.thread_id && meta && meta !== q.thread_id) return { state: "ambiguous", reason: "thread_mismatch" };
   if (t.rollouts.length > 1) {
+    if (t.strictRolloutAmbiguity) return { state: "ambiguous", reason: "several_conversations", terminal: t.terminal };
     // Another conversation is open in the same process (after /clear or a hand-off):
     // ours must be the one written last, and the other must have been quiet since the question.
     const mine = mtimeOf(q.rollout) ?? 0;

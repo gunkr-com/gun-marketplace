@@ -9,6 +9,7 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { planPatch, applyPatch, revertPatch, references } from "../lib/setup.mjs";
+import { stubExecutable } from "./stub-executable.mjs";
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "hq-setup-"));
@@ -57,15 +58,17 @@ test("a layout without a sized tabs block in a column is refused", () => {
 const bin = path.join(tmp, "bin");
 fs.mkdirSync(bin);
 const CALLS = path.join(tmp, "calls.log");
-fs.writeFileSync(path.join(bin, "herdr-app"), `#!/bin/sh
-echo "$*" >> "${CALLS}"
-case "$1" in
-  check) [ -f "$2/main.js" ] && [ -f "$2/qfmt.js" ] && [ -f "$2/mod.json" ] || exit 1; exit 0 ;;
-  status) printf '{"layout":"mine","errors":[]}\\n' ;;
-  *) exit 1 ;;
-esac
-`, { mode: 0o755 });
-fs.writeFileSync(path.join(bin, "hc"), `#!/bin/sh\necho "hc $*" >> "${CALLS}"\nexit 1\n`, { mode: 0o755 });
+const appBin = stubExecutable(bin, "herdr-app", `
+const fs = require("node:fs");
+const path = require("node:path");
+const [cmd, dir] = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(CALLS)}, process.argv.slice(2).join(" ") + "\\n");
+if (cmd === "check") process.exit(["main.js", "qfmt.js", "mod.json"].every(name => fs.existsSync(path.join(dir, name))) ? 0 : 1);
+if (cmd === "status") { console.log(JSON.stringify({ layout: "mine", errors: [] })); process.exit(0); }
+process.exit(1);
+`);
+const failedAppBin = stubExecutable(bin, "herdr-app-failed", `console.error("Error: stub check failed"); process.exit(1);`);
+const hcBin = stubExecutable(bin, "hc", `require("node:fs").appendFileSync(${JSON.stringify(CALLS)}, "hc " + process.argv.slice(2).join(" ") + "\\n"); process.exit(1);`);
 
 function home(name) {
   const app = path.join(tmp, name);
@@ -76,27 +79,30 @@ function home(name) {
   fs.writeFileSync(path.join(app, "shared.json"), JSON.stringify({ layout: "mine" }));
   return app;
 }
-const run = (app, script, args = []) => spawnSync(process.execPath, [path.join(repo, script), ...args], {
+const run = (app, script, args = [], appExecutable = appBin) => spawnSync(process.execPath, [path.join(repo, script), ...args], {
   encoding: "utf8",
-  env: { ...process.env, HERDR_APP_HOME: app, HERDR_APP_BIN: path.join(bin, "herdr-app"), HERDR_QUESTIONS_HC: path.join(bin, "hc"), HERDR_QUESTIONS_NODE: process.execPath, HERDR_QUESTIONS_HOME: "", CODEX_HOME: path.join(tmp, "no-codex") },
+  env: { ...process.env, HERDR_APP_HOME: app, HERDR_APP_BIN: appExecutable, HERDR_QUESTIONS_HC: hcBin, HERDR_QUESTIONS_NODE: process.execPath, HERDR_QUESTIONS_HOME: "", CODEX_HOME: path.join(tmp, "no-codex") },
 });
 
-test("install, status and uninstall round trip", () => {
-  const app = home("h1");
+test("install, status and uninstall round trip", async () => {
+  const app = home("h1 with space 한글");
   const before = fs.readFileSync(path.join(app, "layouts", "mine.json"), "utf8");
   const r = run(app, "install.mjs", ["--language", "ko"]);
   assert.equal(r.status, 0, r.stderr + r.stdout);
   for (const m of ["herdr-questions-badge", "herdr-questions-detail"]) {
     const qf = fs.readFileSync(path.join(app, "mods", m, "qfmt.js"), "utf8");
     assert.ok(!qf.includes("@NODE@") && !qf.includes("@QHOME@") && !qf.includes("@LANG@"), "placeholders filled");
-    assert.ok(qf.includes('"ko"'));
+    const config = await import(`data:text/javascript;base64,${Buffer.from(qf).toString("base64")}`);
+    assert.equal(config.LANG, "ko");
+    assert.equal(config.NODE, process.execPath);
+    assert.equal(path.normalize(config.CLI), path.join(app, "questions", "bin", "herdr-questions.mjs"));
   }
   const q = path.join(app, "questions");
-  assert.equal(fs.statSync(q).mode & 0o777, 0o700);
+  if (process.platform !== "win32") assert.equal(fs.statSync(q).mode & 0o777, 0o700);
   const info = JSON.parse(fs.readFileSync(path.join(q, "install.json"), "utf8"));
   assert.equal(info.package, "herdr-questions");
   assert.deepEqual(Object.keys(info.layouts), ["mine"]);
-  assert.equal(fs.statSync(path.join(q, "install.json")).mode & 0o777, 0o600);
+  if (process.platform !== "win32") assert.equal(fs.statSync(path.join(q, "install.json")).mode & 0o777, 0o600);
   const lay = JSON.parse(fs.readFileSync(path.join(app, "layouts", "mine.json"), "utf8"));
   assert.ok(references(lay));
   assert.equal(fs.readFileSync(path.join(app, "layouts", "main.json"), "utf8").includes("questions"), false, "Herdr's own layouts are never edited");
@@ -122,19 +128,12 @@ test("install, status and uninstall round trip", () => {
 
 test("a failed check changes nothing", () => {
   const app = home("h2");
-  fs.writeFileSync(path.join(bin, "herdr-app.real"), fs.readFileSync(path.join(bin, "herdr-app")));
-  fs.writeFileSync(path.join(bin, "herdr-app"), "#!/bin/sh\necho 'Error: stub check failed' >&2\nexit 1\n", { mode: 0o755 });
-  try {
-    const before = fs.readFileSync(path.join(app, "layouts", "mine.json"), "utf8");
-    const r = run(app, "install.mjs");
-    assert.notEqual(r.status, 0);
-    assert.equal(fs.readFileSync(path.join(app, "layouts", "mine.json"), "utf8"), before);
-    assert.deepEqual(fs.readdirSync(path.join(app, "mods")), []);
-    assert.ok(!fs.existsSync(path.join(app, "questions")));
-  } finally {
-    fs.renameSync(path.join(bin, "herdr-app.real"), path.join(bin, "herdr-app"));
-    fs.chmodSync(path.join(bin, "herdr-app"), 0o755);
-  }
+  const before = fs.readFileSync(path.join(app, "layouts", "mine.json"), "utf8");
+  const r = run(app, "install.mjs", [], failedAppBin);
+  assert.notEqual(r.status, 0);
+  assert.equal(fs.readFileSync(path.join(app, "layouts", "mine.json"), "utf8"), before);
+  assert.deepEqual(fs.readdirSync(path.join(app, "mods")), []);
+  assert.ok(!fs.existsSync(path.join(app, "questions")));
 });
 
 test("--no-layout installs the mods only; Herdr's own layouts are refused", () => {

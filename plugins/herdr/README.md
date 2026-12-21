@@ -13,7 +13,7 @@ Plugins that connect Claude Code to [herdr](https://herdr.dev), the terminal and
 | [`herdr-bg-status`](herdr-bg-status) | Keeps a Claude Code session shown as **working** in herdr while its background work still runs after the turn ends |
 | [`herdr-usage`](herdr-usage) | Shows Codex, Claude Code, Antigravity and Ollama Cloud subscription usage in the Herdr app's status bar, with a detail popup. Antigravity limits follow the CLI's official `/usage` answer. The popup also shows Claude extra usage and Antigravity AI credits. English or Korean interface |
 | [`herdr-files`](herdr-files) | A Files panel for the Herdr app that goes to parent and other folders and edits local Markdown and text files with an explicit, conflict-guarded Save |
-| [`herdr-questions`](herdr-questions) | A badge beside the Herdr app's tab bar and a dialog for the questions Codex sessions ask without stopping, answered into the session that asked. English or Korean interface |
+| [`herdr-questions`](herdr-questions) | A badge and dialog for Codex questions on local and connected Herdr machines, answered into the session that asked. macOS, Linux and Windows; English or Korean interface |
 
 ### herdr-bg-status
 
@@ -80,7 +80,7 @@ Then ask the agent to install herdr-files. Requirements, what it changes, limits
 
 ### herdr-questions
 
-Codex can ask a question and keep working (`request_user_input_async`), so the question gets buried in that session's scrollback. This adds a badge beside the tab bar with the number of open questions and a dialog that lists them by project and session. Pick an option or type an answer, and it goes into the session that asked; if that session cannot be confirmed, nothing is sent and the dialog says why. Questions survive a restart. It needs a personal layout, Codex running in Herdr terminals, and Node.js 22 or newer. macOS and Linux; checked in use on macOS only. The plugin ships a skill; nothing is installed until you ask for it. It works with Claude Code and Codex.
+Codex can ask a question and keep working (`request_user_input_async`), so the question gets buried in that session's scrollback. This adds a badge beside the tab bar with the number of open questions and a dialog that lists them by project and session, including connected machines with the collector installed. Pick an option or type an answer, and it goes into the session that asked; if that session cannot be confirmed, the dialog explains why sending is blocked. Questions survive a restart. It needs a personal layout, Codex running in Herdr terminals, and Node.js 22 or newer. macOS, Linux and Windows are supported. The plugin ships a skill for Claude Code and Codex that installs it on request.
 
 ```bash
 claude plugin install herdr-questions@gun-marketplace     # or: codex plugin add herdr-questions@gun-marketplace
@@ -97,7 +97,7 @@ Then ask the agent to install herdr-questions. Requirements, what it changes, la
 | [`herdr-bg-status`](herdr-bg-status) | 턴이 끝난 뒤에도 백그라운드 작업이 돌고 있으면 herdr에서 Claude Code 세션을 **working**으로 계속 보여 줍니다 |
 | [`herdr-usage`](herdr-usage) | Codex, Claude Code, Antigravity, Ollama Cloud 구독 사용량을 Herdr 앱 하단 바와 상세 팝업에 보여 줍니다. Antigravity 한도는 CLI의 공식 `/usage` 응답을 따릅니다. 팝업에는 Claude 추가 사용과 Antigravity AI 크레딧도 표시합니다. 화면은 영어나 한국어 |
 | [`herdr-files`](herdr-files) | Herdr 앱 Files 패널에서 상위·다른 폴더로 이동하고, 로컬 Markdown·텍스트 파일을 편집해 확인을 거쳐 저장합니다 |
-| [`herdr-questions`](herdr-questions) | Codex 세션이 작업을 멈추지 않고 한 질문을 Herdr 앱 탭 바 옆 배지와 대화 상자에 모으고, 답을 질문한 세션에 보냅니다. 화면은 영어나 한국어 |
+| [`herdr-questions`](herdr-questions) | 로컬과 연결된 Herdr 호스트의 Codex 질문을 배지와 대화 상자에 모으고, 답을 질문한 세션에 보냅니다. macOS, Linux, Windows 지원. 화면은 영어나 한국어 |
 
 ### herdr-bg-status
 
@@ -164,7 +164,7 @@ claude plugin install herdr-files@gun-marketplace     # 또는: codex plugin add
 
 ### herdr-questions
 
-Codex는 질문을 하고도 작업을 계속할 수 있어서(`request_user_input_async`), 질문이 그 세션의 스크롤 속에 묻히기 쉽습니다. 이 플러그인은 탭 바 옆에 열린 질문 수를 보여 주는 배지와, 질문을 프로젝트와 세션별로 보여 주는 대화 상자를 더합니다. 선택지를 고르거나 답을 입력하면 질문한 세션으로 보내고, 그 세션을 확인할 수 없으면 보내지 않고 이유를 알려 줍니다. 질문은 재시작해도 남습니다. 개인 레이아웃, Herdr 터미널에서 실행한 Codex, Node.js 22 이상이 필요합니다. macOS와 Linux용이며, 실제 사용은 macOS에서만 확인했습니다. 플러그인에는 스킬이 들어 있고, 요청하기 전에는 아무것도 설치하지 않습니다. Claude Code와 Codex에서 쓸 수 있습니다.
+Codex는 질문을 하고도 작업을 계속할 수 있어서(`request_user_input_async`), 질문이 그 세션의 스크롤 속에 묻히기 쉽습니다. 이 플러그인은 탭 바 옆에 열린 질문 수를 보여 주는 배지와, 질문을 프로젝트와 세션별로 보여 주는 대화 상자를 더합니다. 수집기가 설치된 연결 호스트의 질문도 함께 표시합니다. 선택지를 고르거나 답을 입력하면 질문한 세션으로 보내고, 그 세션을 확인할 수 없으면 전송이 차단된 이유를 알려 줍니다. 질문은 재시작해도 남습니다. 개인 레이아웃, Herdr 터미널에서 실행한 Codex, Node.js 22 이상이 필요합니다. macOS, Linux, Windows를 지원하며 Claude Code와 Codex의 스킬에서 요청 시 설치할 수 있습니다.
 
 ```bash
 claude plugin install herdr-questions@gun-marketplace     # 또는: codex plugin add herdr-questions@gun-marketplace

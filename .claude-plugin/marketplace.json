@@ -59,7 +59,7 @@
       "name": "herdr-questions",
       "source": "./plugins/herdr/herdr-questions",
       "category": "herdr",
-      "description": "A Herdr app badge and dialog for the questions Codex sessions ask without stopping: see them by project and session and answer into the session that asked; its skill installs, checks and removes it"
+      "description": "A Herdr app badge and dialog for Codex questions on local and connected machines: answer into the session that asked. Supports macOS, Linux and Windows; its skill installs, checks and removes it"
     },
     {
       "name": "cab-of-one",
