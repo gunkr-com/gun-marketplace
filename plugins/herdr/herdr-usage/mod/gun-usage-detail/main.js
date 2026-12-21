@@ -4,7 +4,7 @@ import { View, div, svg, image } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { theme, props, closeOverlay, exec, readTextFile, shared, setShared, focused, panes } from "herdr";
 import { NODE, USAGE_HOME, SOURCES, SHARED_KEY, now, ago, until, clock, windowState, fmtPct, barColor, isStale, statusText, methodText, newest, focusedContext } from "./fmt.js";
-import { strings, windowName, groupName, sourceMessage } from "./i18n.js";
+import { strings, windowName, groupName, sourceMessage, extraCreditLines } from "./i18n.js";
 
 const L = strings();
 // Column widths fit the longer of the English and Korean copy.
@@ -91,6 +91,7 @@ export default class GunUsageDetail extends View {
       if (g.spend) body.push(div().text_size(11).text_color(t.dim).child(L.spend(g.spend.used_percent != null ? fmtPct(g.spend.used_percent) : null, g.spend.resets_at ? clock(g.spend.resets_at) : null)));
       if (g.credits) body.push(div().text_size(11).text_color(t.dim).child(L.credits(g.credits)));
       if (g.balance_usd != null) body.push(div().text_size(11).text_color(t.dim).child(L.purchased(g.balance_usd.toFixed(2))));
+      for (const line of extraCreditLines(g)) body.push(div().text_size(11).text_color(t.dim).child(line));
     }
     if (src.id === "ollama") {
       const l = snap?.local?.ollama;

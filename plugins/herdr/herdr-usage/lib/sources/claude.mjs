@@ -54,6 +54,23 @@ export async function claudeLogin(file, { platform = process.platform, keychain 
   return { oauth: readJson(file)?.claudeAiOauth, keychain: false };
 }
 
+/**
+ * Extra usage (credits that pay for work past the plan limits), from the same
+ * response. Amounts are in minor units of `currency`. The response has not been
+ * seen to carry a credit balance, so none is claimed: only on/off, the explicit
+ * "out of credits" reason, and what was spent against the monthly limit.
+ */
+export function extraUsageOf(data) {
+  const x = data?.extra_usage;
+  if (!x || typeof x !== "object" || typeof x.is_enabled !== "boolean") return { state: "unknown" };
+  const currency = typeof x.currency === "string" && /^[A-Z]{3}$/.test(x.currency) ? x.currency : null;
+  const dec = Number.isInteger(x.decimal_places) && x.decimal_places >= 0 && x.decimal_places <= 4 ? x.decimal_places : null;
+  // Without a known unit an amount could be off by 100x: leave it out.
+  const amount = (v) => currency && dec != null && typeof v === "number" && Number.isFinite(v) && v >= 0 ? (v / 10 ** dec).toFixed(dec) : null;
+  return { state: x.disabled_reason === "out_of_credits" ? "none" : x.is_enabled ? "on" : "off",
+    used: amount(x.used_credits), limit: amount(x.monthly_limit), currency };
+}
+
 export function groupsFromUsage(data, { dir, plan = null, observed = nowS() }) {
   const windows = [];
   for (const [id, dur, label] of [
@@ -69,7 +86,7 @@ export function groupsFromUsage(data, { dir, plan = null, observed = nowS() }) {
   }
   if (!windows.length) return [];
   return [{ key: `claude-${hash(dir, 8)}`, label: path.basename(dir), plan, observed_at: observed,
-    windows, credits: null, balance_usd: null, spend: null }];
+    windows, credits: null, balance_usd: null, spend: null, extra_usage: extraUsageOf(data) }];
 }
 
 export function retryAt(response, now = nowS()) {

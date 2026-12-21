@@ -9,10 +9,12 @@ Show, at a glance in Herdr's status bar, how much of each AI subscription window
 ## Pieces
 
 1. **Status bar mod** (`gun-usage-bar`): a copy of what Herdr's shipped `workspace-status` shows (machine, branch, agents, "needs you", palette hint) plus one chip per source with its remaining percent. It narrows to the lowest window, then to icons only, as the bar gets narrower. Runs the collector every 60 s with `exec`; clicking opens the popup; `open` and `refresh` commands.
-2. **Detail mod** (`gun-usage-detail`): a dialog overlay listing each source's windows with remaining/used bars, reset time and countdown, observation time and method, source status, and a manual refresh that shares the new snapshot with the bar.
+2. **Detail mod** (`gun-usage-detail`): a dialog overlay listing each source's windows with remaining/used bars, reset time and countdown, observation time and method, source status, credits beyond the plan, and a manual refresh that shares the new snapshot with the bar.
 3. **Layout** (`gun-usage`): Herdr's `main` layout with the `status` block pointed at the bar. Shipped mods and layouts stay untouched.
 4. **Collector** (`bin/herdr-usage snapshot`): one Node.js script, no dependencies, single-flight with a lock. Writes a normalized snapshot (`schema: 1`, per-source `status`, `method`, `observed_at`, `stale_after_s`, `groups[].windows[]`).
    - Codex: a short-lived `codex app-server`, `account/rateLimits/read`, bounded time, process group killed (Windows: only its PID tree via taskkill); fallback to the newest `rate_limits` event in session rollouts with the event's own timestamp.
+   - Claude Code: `GET /api/oauth/usage` with the CLI's own login. `extra_usage` in the same answer gives on, off, out of credits (`disabled_reason`) or unknown when missing; amounts are minor units scaled by `decimal_places`, left out when the unit is missing. Never derive a balance from the monthly limit.
+   - Antigravity: `agy -p /usage --output-format json`, then `-p /credits` for `remaining_credits`. Send `/credits` only after a valid `/usage` command answer (zero turns and tokens): an older CLI would run it as a prompt. 35 s and 8 s limits, 40 s together, inside the mods' 45 s. A failed credit read is "unavailable", never 0, and leaves the quota as is.
    - Ollama Cloud: `GET /api/balance`, device-key signature or `OLLAMA_API_KEY` Bearer. Local Ollama by HTTP only.
    - Network sources automatically every 5 minutes (Claude OAuth every 15), forced refresh at most once a minute and restarting the automatic clock, 429 `Retry-After` honored, last good values kept with their original time.
 5. **Statusline capture** for Claude Code and agy: Windows uses a Node.js wrapper that captures locally after the original command exits; macOS/Linux use a POSIX `sh` wrapper set as `statusLine.command` runs the original command with identical stdin, stdout, stderr and exit code, then hands the payload to `herdr-usage capture` in the background. The capture keeps a whitelist (rate limits, context percent, model name, cwd folder name, hashed session id, Herdr terminal id) in a 0600 file per session, and moves `observed_at` only when the quota values change.
@@ -25,4 +27,4 @@ Show, at a glance in Herdr's status bar, how much of each AI subscription window
 
 ## Network and programs
 
-The mods run the collector with `exec`. The collector runs `codex app-server` and calls `ollama.com` and `127.0.0.1:11434`. It reads `~/.ollama/id_ed25519` to sign the Ollama request and Codex session files under `$CODEX_HOME`. It calls no model.
+The mods run the collector with `exec`. The collector runs `codex app-server` and the `agy` print commands `/usage` and `/credits`, and calls `api.anthropic.com` (and `platform.claude.com` to renew an expired file login), `ollama.com` and `127.0.0.1:11434`. It reads `~/.ollama/id_ed25519` to sign the Ollama request and Codex session files under `$CODEX_HOME`. It calls no model.
