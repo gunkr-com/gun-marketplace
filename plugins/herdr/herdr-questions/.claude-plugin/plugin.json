@@ -1,0 +1,11 @@
+{
+  "name": "herdr-questions",
+  "version": "0.1.0",
+  "description": "A Herdr app badge and dialog for the questions Codex sessions ask without stopping (request_user_input_async): see them by project and session, and answer straight into the session that asked; its skill installs, checks and removes it",
+  "author": {
+    "name": "gunkr-com"
+  },
+  "repository": "https://github.com/gunkr-com/gun-marketplace",
+  "license": "MIT",
+  "keywords": ["herdr", "codex", "questions", "inbox"]
+}

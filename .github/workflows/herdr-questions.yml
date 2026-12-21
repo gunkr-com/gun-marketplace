@@ -1,0 +1,41 @@
+name: herdr-questions
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "plugins/herdr/herdr-questions/**"
+      - ".claude-plugin/marketplace.json"
+      - ".agents/plugins/marketplace.json"
+      - ".github/workflows/herdr-questions.yml"
+  pull_request:
+    paths:
+      - "plugins/herdr/herdr-questions/**"
+      - ".claude-plugin/marketplace.json"
+      - ".agents/plugins/marketplace.json"
+      - ".github/workflows/herdr-questions.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Catalogs and manifests
+        run: node plugins/herdr/herdr-questions/test/catalog-check.mjs
+      - name: Syntax of the mods and scripts
+        working-directory: plugins/herdr/herdr-questions
+        shell: bash
+        run: for f in mod/*/*.js bin/*.mjs lib/*.mjs install.mjs uninstall.mjs status.mjs; do node --check "$f"; done
+      - name: Tests (synthetic transcripts, temporary Herdr home, stub herdr-app, hc and lsof; no running Herdr or Codex)
+        working-directory: plugins/herdr/herdr-questions
+        run: node --test test/*.test.mjs
