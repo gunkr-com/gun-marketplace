@@ -8,6 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { answer, locate, checkScreen, setStatus } from "../lib/send.mjs";
 import { statePaths, readState } from "../lib/store.mjs";
+import { stubExecutable } from "./stub-executable.mjs";
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hq-send-"));
 after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -15,8 +16,7 @@ const WORLD = path.join(dir, "world.json"), LOG = path.join(dir, "hc.log");
 
 // hc stand-in: ls/get/read from the world file; send logs, then (when told to)
 // appends the typed text to the rollout as a user message, like Codex does.
-const HC = path.join(dir, "hc");
-fs.writeFileSync(HC, `#!${process.execPath}
+const HC = stubExecutable(dir, "hc", `
 const fs = require("fs");
 const w = JSON.parse(fs.readFileSync(${JSON.stringify(WORLD)}, "utf8"));
 const a = process.argv.slice(2);
@@ -35,12 +35,11 @@ if (a[0] === "send") {
   console.log('{"started":true,"status":"working"}'); process.exit(0);
 }
 process.exit(2);
-`, { mode: 0o755 });
-const LSOF = path.join(dir, "lsof");
-fs.writeFileSync(LSOF, `#!${process.execPath}
+`);
+const LSOF = stubExecutable(dir, "lsof", `
 const w = JSON.parse(require("fs").readFileSync(${JSON.stringify(WORLD)}, "utf8"));
 for (const t of w.terminals) { console.log("p" + t.pid); for (const r of t.rollouts) console.log("n" + r); }
-`, { mode: 0o755 });
+`);
 
 const env = { ...process.env, HERDR_QUESTIONS_LSOF: LSOF, HC_TERMINAL_ID: "t-self", HC_SCOPE: "scope" };
 const OK_SCREEN = "• Working\n\n› Ask Codex to do anything\n\n  main · Context 12% used\n  ← for agents · ? for shortcuts";
@@ -145,6 +144,8 @@ test("locate: several conversations in one process need ours newest and the othe
   const found = { ok: true, terminals: [{ terminal: "t1", pid: 1, status: "idle", rollouts: ["/a", "/b"] }] };
   const files = { "/a": { thread_id: "A" } };
   assert.equal(locate(q, found, files, (f) => ({ "/a": 5000, "/b": 500 })[f]).state, "live");
+  const strict = { ...found, terminals: [{ ...found.terminals[0], strictRolloutAmbiguity: true }] };
+  assert.equal(locate(q, strict, files, (f) => ({ "/a": 5000, "/b": 500 })[f]).state, "ambiguous", "Windows tree ownership does not establish which conversation receives the answer");
   assert.equal(locate(q, found, files, (f) => ({ "/a": 5000, "/b": 6000 })[f]).state, "ambiguous");
   assert.equal(locate(q, found, files, (f) => ({ "/a": 5000, "/b": 2000 })[f]).state, "ambiguous", "the other was written after the question");
   assert.equal(locate(q, found, { "/a": { thread_id: "B" } }).state, "ambiguous", "thread mismatch");

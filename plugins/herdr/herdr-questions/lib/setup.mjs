@@ -8,7 +8,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { spawnSync } from "node:child_process";
 
-export const VERSION = "0.1.0";
+export const VERSION = "0.1.2";
 export const MIN_NODE = 22;
 export const PACKAGE = "herdr-questions";
 export const MODS = ["herdr-questions-badge", "herdr-questions-detail"];
@@ -26,7 +26,7 @@ export function paths(env = process.env) {
   return { app, home, mods: path.join(app, "mods"), layouts: path.join(app, "layouts"), info: path.join(home, "install.json"), backups: path.join(home, "backups"), state: path.join(home, "state") };
 }
 
-export const supportedPlatform = (p = process.platform) => p === "darwin" || p === "linux";
+export const supportedPlatform = (p = process.platform) => p === "darwin" || p === "linux" || p === "win32";
 
 export function readJson(file, fallback = null) {
   try { return JSON.parse(fs.readFileSync(file, "utf8")); } catch { return fallback; }
@@ -47,7 +47,8 @@ export const layoutText = (layout) => JSON.stringify(layout, null, 2) + "\n";
 
 const isExec = (p) => { try { fs.accessSync(p, fs.constants.X_OK); return fs.statSync(p).isFile(); } catch { return false; } };
 export function which(name) {
-  for (const dir of (process.env.PATH || "").split(path.delimiter)) if (dir && isExec(path.join(dir, name))) return path.join(dir, name);
+  const executable = process.platform === "win32" && !path.extname(name) ? `${name}.exe` : name;
+  for (const dir of (process.env.PATH || "").split(path.delimiter)) if (dir && isExec(path.join(dir, executable))) return path.join(dir, executable);
   return null;
 }
 
@@ -55,6 +56,7 @@ export function which(name) {
 export function findHerdrApp() {
   if (process.env.HERDR_APP_BIN) return isExec(process.env.HERDR_APP_BIN) ? process.env.HERDR_APP_BIN : null;
   const cands = [which("herdr-app"), path.join(os.homedir(), ".local", "bin", "herdr-app")];
+  if (process.platform === "win32" && process.env.LOCALAPPDATA) cands.push(path.join(process.env.LOCALAPPDATA, "Programs", "herdr-app", "herdr-app.exe"));
   if (process.platform === "darwin") cands.push("/Applications/Herdr.app/Contents/MacOS/Herdr", path.join(os.homedir(), "Applications", "Herdr.app", "Contents", "MacOS", "Herdr"));
   return cands.find((p) => p && isExec(p)) ?? null;
 }
@@ -62,7 +64,9 @@ export function findHerdrApp() {
 /** hc (herdr-core): HERDR_QUESTIONS_HC, else PATH, else ~/.local/bin. */
 export function findHcBin() {
   if (process.env.HERDR_QUESTIONS_HC) return isExec(process.env.HERDR_QUESTIONS_HC) ? process.env.HERDR_QUESTIONS_HC : null;
-  return [which("hc"), path.join(os.homedir(), ".local", "bin", "hc")].find((p) => p && isExec(p)) ?? null;
+  const cands = [which("hc"), path.join(os.homedir(), ".local", "bin", "hc")];
+  if (process.platform === "win32" && process.env.LOCALAPPDATA) cands.push(path.join(process.env.LOCALAPPDATA, "Programs", "herdr-core", "hc.exe"));
+  return cands.find((p) => p && isExec(p)) ?? null;
 }
 
 /** The Node.js to bake into the mods: HERDR_QUESTIONS_NODE, else a launcher on PATH

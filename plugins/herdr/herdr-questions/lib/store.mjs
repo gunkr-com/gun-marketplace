@@ -75,6 +75,12 @@ export function withState(P, fn, { waitMs = 10_000, write = true } = {}) {
       fs.writeFileSync(path.join(P.lock, "owner.json"), JSON.stringify({ pid: process.pid, token, at: Date.now() }), { mode: 0o600 });
       break;
     } catch (e) {
+      // Windows can report EPERM while another writer's lock directory is
+      // being removed. Retry creation within the same bounded wait.
+      if (process.platform === "win32" && e.syscall === "mkdir" && ["EPERM", "EACCES"].includes(e.code) && Date.now() <= deadline) {
+        sleep(30);
+        continue;
+      }
       if (e.code !== "EEXIST") throw e;
       if (lockIsStale(P.lock)) {
         // Move it aside first, then make sure what moved is the dead one: if a

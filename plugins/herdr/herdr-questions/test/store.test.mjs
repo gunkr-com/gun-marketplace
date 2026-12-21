@@ -16,8 +16,10 @@ const storeUrl = new URL("../lib/store.mjs", import.meta.url).href;
 test("writes are owner-only and the lock is released", () => {
   const P = statePaths(path.join(dir, "a"));
   withState(P, (s) => { s.questions.x = { key: "x" }; });
-  assert.equal(fs.statSync(P.file).mode & 0o777, 0o600);
-  assert.equal(fs.statSync(P.state).mode & 0o777, 0o700);
+  if (process.platform !== "win32") {
+    assert.equal(fs.statSync(P.file).mode & 0o777, 0o600);
+    assert.equal(fs.statSync(P.state).mode & 0o777, 0o700);
+  }
   assert.ok(!fs.existsSync(P.lock));
   assert.ok(readState(P.file).questions.x);
 });

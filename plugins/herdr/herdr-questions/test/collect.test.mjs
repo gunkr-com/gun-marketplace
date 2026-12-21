@@ -22,6 +22,16 @@ const tokens = (used) => line({ timestamp: "2026-12-19T04:00:03.000Z", type: "ev
 const found = (terms) => ({ ok: true, terminals: terms });
 const term = (t, rollouts) => ({ terminal: t, pid: 100, status: "working", where: "p / 1", rollouts });
 
+test("Windows collector accepts a canonical rollout path under a profile path alias", { skip: process.platform !== "win32" }, () => {
+  const f = file();
+  fs.writeFileSync(f, meta("th") + asked("call_canonical", ["Question"]));
+  const canonical = fs.realpathSync.native(f);
+  const s = emptyState();
+  const info = collect(s, found([term("t1", [canonical])]), { sessionsRoot: dir.toUpperCase() });
+  assert.equal(info.added, 1);
+  assert.equal(s.questions["call_canonical#0"].rollout, canonical);
+});
+
 test("open rollouts are read; questions, context and a native reply are recorded", () => {
   const f = file();
   fs.writeFileSync(f, meta("th1") + asked("call_1", ["Q one", "Q two"]) + tokens(110582));

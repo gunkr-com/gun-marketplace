@@ -1,7 +1,7 @@
 {
   "name": "herdr-questions",
-  "version": "0.1.0",
-  "description": "A Herdr app badge and dialog for the questions Codex sessions ask without stopping: see them by project and session, and answer straight into the session that asked.",
+  "version": "0.1.2",
+  "description": "A Herdr app badge and dialog for Codex questions on local and connected machines: answer into the session that asked. Supports macOS, Linux and Windows.",
   "author": {
     "name": "gunkr-com",
     "url": "https://github.com/gunkr-com"

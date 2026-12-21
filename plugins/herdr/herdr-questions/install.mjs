@@ -42,7 +42,7 @@ if (opts.layout != null && !validLayoutName(opts.layout)) fail(`"${opts.layout}"
 if (opts.language != null && !LANGUAGES.includes(opts.language)) fail(`unsupported language "${opts.language}"`, "Use en or ko.");
 
 // ---- 1. Checks (no writes) --------------------------------------------------
-if (!supportedPlatform()) fail(`unsupported platform ${process.platform}`, "herdr-questions supports macOS and Linux (it reads which files a Codex process has open).");
+if (!supportedPlatform()) fail(`unsupported platform ${process.platform}`, "herdr-questions supports macOS, Linux and Windows (it reads which files a Codex process has open).");
 if (Number(process.versions.node.split(".")[0]) < MIN_NODE) fail(`Node.js ${process.versions.node} is too old`, `Run it with Node.js ${MIN_NODE} or newer.`);
 const P = paths();
 if (!fs.existsSync(P.mods) || !fs.existsSync(P.layouts)) fail(`Herdr home not found at ${P.app}`, "Open Herdr once, or set HERDR_APP_HOME to its home folder.");
@@ -85,7 +85,8 @@ if (!opts.noLayout) {
 
 // Stage the mods with the paths filled in, and let herdr-app check them.
 const GENERATED = new Set(["gpui-kit.d.ts", "jsconfig.json"]);
-const sub = (s) => s.replaceAll("@NODE@", node).replaceAll("@QHOME@", P.home).replaceAll("@LANG@", language);
+const literalContent = (value) => JSON.stringify(value).slice(1, -1);
+const sub = (s) => s.replaceAll("@NODE@", () => literalContent(node)).replaceAll("@QHOME@", () => literalContent(P.home)).replaceAll("@LANG@", language);
 function copyTree(from, to, transform) {
   fs.mkdirSync(to, { recursive: true });
   for (const e of fs.readdirSync(from, { withFileTypes: true })) {
@@ -107,8 +108,7 @@ for (const m of MODS) {
 // The collector: bin + lib, with a package.json so Node reads them as modules.
 const coll = path.join(stage, "collector");
 copyTree(path.join(repo, "bin"), path.join(coll, "bin"));
-fs.mkdirSync(path.join(coll, "lib"), { recursive: true });
-for (const f of ["rollout.mjs", "store.mjs", "discover.mjs", "collect.mjs", "send.mjs"]) fs.copyFileSync(path.join(repo, "lib", f), path.join(coll, "lib", f));
+copyTree(path.join(repo, "lib"), path.join(coll, "lib"));
 fs.writeFileSync(path.join(coll, "package.json"), '{ "type": "module", "private": true }\n');
 
 // ---- 2. Apply ---------------------------------------------------------------

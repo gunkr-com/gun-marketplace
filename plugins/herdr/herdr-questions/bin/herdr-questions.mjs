@@ -20,6 +20,7 @@ import { homeDir, statePaths, withState, readState } from "../lib/store.mjs";
 import { discover, findHc } from "../lib/discover.mjs";
 import { collect } from "../lib/collect.mjs";
 import { answer, setStatus, locate } from "../lib/send.mjs";
+import { mergeRemote, dispatchRemote } from "../lib/remote.mjs";
 
 // Installed, this file is <home>/bin/herdr-questions.mjs and keeps its store in
 // <home>/state, whatever the environment says. From a source checkout it uses
@@ -35,6 +36,12 @@ let installed = {};
 try { installed = JSON.parse(fs.readFileSync(path.join(P.home, "install.json"), "utf8")); } catch {}
 const hc = findHc(process.env.HERDR_QUESTIONS_HC || !installed.hc ? process.env : { ...process.env, HERDR_QUESTIONS_HC: installed.hc });
 const [cmd, ...args] = process.argv.slice(2);
+const localOnly = process.env.HERDR_QUESTIONS_LOCAL_ONLY === "1";
+
+function combinedView(withText) {
+  const local = view(pass(), withText);
+  return localOnly ? local : mergeRemote(local, { hc });
+}
 
 function pass() {
   let found = { ok: false, terminals: [] }, view = null;
@@ -85,18 +92,22 @@ function view({ state, found }, withText) {
 }
 
 switch (cmd) {
-  case "snapshot": out(view(pass(), true)); break;
-  case "count": out(view(pass(), false)); break;
+  case "snapshot": out(await combinedView(true)); break;
+  case "count": out(await combinedView(false)); break;
   case "answer": {
     const afterCheck = args[2] === "--after-check";
     const [key, text] = args;
     if (!key || text == null || args.length !== (afterCheck ? 3 : 2)) usage("answer needs <key> <text> [--after-check]");
-    out(answer({ P, hc, key, text, sessionsRoot, afterCheck }));
+    const remote = localOnly ? null : dispatchRemote({ hc, cmd, key, text, afterCheck });
+    out(remote ?? answer({ P, hc, key, text, sessionsRoot, afterCheck }));
     break;
   }
   case "dismiss": case "restore": {
     if (args.length !== 1) usage(`${cmd} needs <key>`);
-    try { out(setStatus({ P, key: args[0], to: cmd === "dismiss" ? "dismissed" : "open" })); } catch (e) { out({ ok: false, code: e.code === "EBUSY" ? "busy" : "unknown" }); }
+    try {
+      const remote = localOnly ? null : dispatchRemote({ hc, cmd, key: args[0] });
+      out(remote ?? setStatus({ P, key: args[0], to: cmd === "dismiss" ? "dismissed" : "open" }));
+    } catch (e) { out({ ok: false, code: e.code === "EBUSY" ? "busy" : "unknown" }); }
     break;
   }
   default: usage(cmd ? `unknown command ${cmd}` : "no command");
