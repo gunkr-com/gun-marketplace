@@ -6,12 +6,25 @@ import { agyWindow } from "../capture.mjs";
 import { nowS, windowOf, installInfo } from "../util.mjs";
 import { msg } from "../messages.mjs";
 
+// Both reads together stay inside the 45 s the mods give the collector.
+const QUOTA_MS = 35_000, CREDITS_MS = 8_000, TOTAL_MS = 40_000;
+
+/** Supported read-only print command. Reject an agent response, cached session,
+ *  or any unexpected execution rather than presenting it as an account read. */
+function isCommandAnswer(payload, name) {
+  return payload?.status === "SUCCESS" && payload?.command?.name === name &&
+    payload?.num_turns === 0 && !payload?.conversation_id &&
+    Object.values(payload?.usage ?? {}).every((n) => n === 0);
+}
+
+/** `/credits` answer -> AI credits. A reported 0 is a balance; a missing number is not. */
+export function parseAgyCredits(payload) {
+  const n = isCommandAnswer(payload, "credits") ? payload.command.data?.remaining_credits : null;
+  return typeof n === "number" && Number.isFinite(n) && n >= 0 ? { status: "ok", remaining: n } : { status: "unavailable" };
+}
+
 export function parseAgyQuota(payload, observed = nowS()) {
-  // Supported read-only print command. Reject an agent response, cached session,
-  // or any unexpected execution rather than presenting it as a quota read.
-  if (payload?.status !== "SUCCESS" || payload?.command?.name !== "usage" ||
-      payload?.num_turns !== 0 || payload?.conversation_id ||
-      Object.values(payload?.usage ?? {}).some((n) => typeof n !== "number" || n !== 0)) return [];
+  if (!isCommandAnswer(payload, "usage")) return [];
   const windows = [];
   const groups = payload.command.data?.groups;
   for (const b of (Array.isArray(groups) ? groups : []).flatMap((g) => Array.isArray(g?.buckets) ? g.buckets : [])) {
@@ -30,17 +43,18 @@ export function parseAgyQuota(payload, observed = nowS()) {
     observed_at: observed, windows, credits: null, balance_usd: null, spend: null }] : [];
 }
 
-function readQuota() {
+function readCommand(command, timeout) {
   return new Promise((resolve, reject) => {
     const recorded = installInfo().agy;
     const agy = process.env.HERDR_USAGE_AGY || (typeof recorded === "string" && recorded) ||
       findAgy();
     if (!agy) return reject(new Error("quota_command_failed"));
-    // Installed 1.5.7 documents /usage as a read-only print command: force-loads
-    // current quota, zero agent turns/tokens and no conversation. The CLI owns
-    // credential refresh. Never substitute a natural-language prompt here.
-    execFile(agy, ["-p", "/usage", "--output-format", "json"],
-      { cwd: os.homedir(), windowsHide: true, timeout: 35_000, maxBuffer: 256 * 1024 },
+    // /usage and /credits are documented read-only print commands: zero agent
+    // turns/tokens and no conversation. The CLI owns credential refresh.
+    // Never substitute a natural-language prompt here.
+    execFile(agy, ["-p", command, "--output-format", "json"],
+      // The extra credit read must end on time, even if the CLI ignores SIGTERM.
+      { cwd: os.homedir(), windowsHide: true, timeout, maxBuffer: 256 * 1024, killSignal: command === "/credits" ? "SIGKILL" : "SIGTERM" },
       (error, stdout) => {
         if (error) return reject(new Error("quota_command_failed"));
         try { resolve(JSON.parse(stdout)); } catch { reject(new Error("quota_command_invalid")); }
@@ -48,10 +62,17 @@ function readQuota() {
   });
 }
 
-export async function collectAgy({ read = readQuota, now = nowS } = {}) {
+/** The AI credit balance. Never throws: a failed read must not hide the quota. */
+async function readCredits(read, timeout) {
+  if (timeout < 1000) return { status: "unavailable" };
+  try { return parseAgyCredits(await read("/credits", timeout)); } catch { return { status: "unavailable" }; }
+}
+
+export async function collectAgy({ read = readCommand, now = nowS, clock = Date.now } = {}) {
   const base = { method: "quota-api", groups: [], last_error: null };
+  const started = clock();
   try {
-    const payload = await read();
+    const payload = await read("/usage", QUOTA_MS);
     const observed = now();
     if (payload.error) {
       const connect = ["login_required", "http_401", "http_403"].includes(payload.error);
@@ -62,6 +83,10 @@ export async function collectAgy({ read = readQuota, now = nowS } = {}) {
     }
     const groups = parseAgyQuota(payload, observed);
     if (!groups.length) return { ...base, status: "unavailable", ...msg(["agy_no_quota"]) };
+    // Read only after a valid /usage answer, not in parallel. agy 1.1.11 added print
+    // answers for both commands at once, so that answer proves /credits is a command
+    // here too; an agy without them would take the text as a prompt for the model.
+    groups[0].ai_credits = await readCredits(read, Math.min(CREDITS_MS, TOTAL_MS - (clock() - started)));
     return { ...base, groups, status: "ok", ...msg(["agy_live"]) };
   } catch {
     return { ...base, status: "error", ...msg(["agy_failed"]), last_error: "quota_command_failed" };

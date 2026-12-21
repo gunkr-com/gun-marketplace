@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { collectClaude, claudeLogin, groupsFromUsage, keychainAccount, readKeychain, retryAt } from "../lib/sources/claude.mjs";
+import { collectClaude, claudeLogin, extraUsageOf, groupsFromUsage, keychainAccount, readKeychain, retryAt } from "../lib/sources/claude.mjs";
 
 function account(t, oauth) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-claude-test-"));
@@ -247,4 +247,37 @@ test("custom config isolation holds: no Keychain lookup at all, whatever the acc
   assert.equal(ran, false);
   assert.equal(result.oauth.accessToken, "custom-token");
   assert.equal(result.keychain, false);
+});
+
+test("extra usage: on, off, out of credits and not reported stay apart", () => {
+  const x = (o) => extraUsageOf({ extra_usage: { is_enabled: false, monthly_limit: 5000, used_credits: 0, currency: "USD", decimal_places: 2, disabled_reason: null, ...o } });
+  assert.deepEqual(x({ is_enabled: true, used_credits: 1234 }), { state: "on", used: "12.34", limit: "50.00", currency: "USD" });
+  assert.equal(x({ disabled_reason: "out_of_credits" }).state, "none");
+  assert.equal(x({ is_enabled: true, disabled_reason: "out_of_credits" }).state, "none");
+  assert.equal(x({}).state, "off");
+  assert.equal(x({ disabled_reason: "something_new" }).state, "off");
+  for (const missing of [{}, null, { extra_usage: null }, { extra_usage: {} }, { extra_usage: { is_enabled: "true" } }]) {
+    assert.deepEqual(extraUsageOf(missing), { state: "unknown" });
+  }
+});
+
+test("extra usage: an amount without a known unit is left out, and null is not zero", () => {
+  const x = (o) => extraUsageOf({ extra_usage: { is_enabled: true, monthly_limit: 5000, used_credits: 0, currency: "JPY", decimal_places: 0, ...o } });
+  assert.deepEqual(x({}), { state: "on", used: "0", limit: "5000", currency: "JPY" });
+  assert.equal(x({ monthly_limit: null }).limit, null);
+  assert.equal(x({ used_credits: null }).used, null);
+  assert.equal(x({ decimal_places: undefined }).used, null);
+  assert.equal(x({ currency: "$" }).limit, null);
+});
+
+test("extra usage comes with the quota in one request and does not change the windows", async (t) => {
+  const a = account(t, { accessToken: "token" });
+  let calls = 0;
+  const r = await collectClaude({ settingsPath: a.settingsPath, fetcher: async () => { calls++;
+    return response({ five_hour: { utilization: 10 }, extra_usage: { is_enabled: false, disabled_reason: "out_of_credits" } }); } });
+  assert.equal(calls, 1);
+  assert.equal(r.groups[0].windows.length, 1);
+  assert.equal(r.groups[0].extra_usage.state, "none");
+  const old = groupsFromUsage({ five_hour: { utilization: 10 } }, { dir: "account" });
+  assert.equal(old[0].extra_usage.state, "unknown");
 });

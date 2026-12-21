@@ -12,7 +12,7 @@ Subscription usage for Codex, Claude Code, Antigravity (agy) and Ollama Cloud in
 
 ## English
 
-The status bar keeps everything Herdr's own `workspace-status` shows (machine, branch, agents count, "needs you", the palette hint) and adds how much of each usage window is left, on the right. Click it, or run `herdr-app do gun-usage-bar.open`, for a popup with every window: remaining and used percent, the reset time, when the value was observed, and a manual refresh (`r`). The interface is in English or Korean; see [Language](#language).
+The status bar keeps everything Herdr's own `workspace-status` shows (machine, branch, agents count, "needs you", the palette hint) and adds how much of each usage window is left, on the right. Click it, or run `herdr-app do gun-usage-bar.open`, for a popup with every window: remaining and used percent, the reset time, when the value was observed, credits beyond the plan where the service reports them, and a manual refresh (`r`). The interface is in English or Korean; see [Language](#language).
 
 With the usage bar open, quota refreshes automatically every 5 minutes (Claude Code every 15 minutes), including Antigravity on macOS, Linux and Windows; no conversation is needed.
 
@@ -112,7 +112,7 @@ A CLI whose config folder does not exist is skipped. If the folder exists but `s
 | :- | :- | :- |
 | Codex | A short-lived `codex app-server` runs `account/rateLimits/read` (15 s limit; its process group is killed afterwards). If that fails, the newest `rate_limits` event in recent `$CODEX_HOME/sessions` rollouts, with the event's own time | Live query / Codex turn log |
 | Claude Code | Existing local OAuth login (the current user's macOS Keychain entry, as Claude Code selects it, or the credential file) queries subscription usage directly; statusline captures remain a fallback and provide context | Live query / Session data |
-| Antigravity | The CLI's read-only `-p /usage --output-format json` refreshes quota without an agent turn. Its last successful answer defines which buckets exist, so a bucket it does not list is not filled in from sessions. For example, on accounts where Argon is included in the shared Gemini limit, an older separate Argon weekly bucket from a session is not shown. Statusline captures remain the fallback until a direct query has succeeded | Live query / Session data |
+| Antigravity | The CLI's read-only `-p /usage --output-format json` refreshes quota without an agent turn. Its last successful answer defines which buckets exist, so a bucket it does not list is not filled in from sessions. For example, on accounts where Argon is included in the shared Gemini limit, an older separate Argon weekly bucket from a session is not shown. Statusline captures remain the fallback until a direct query has succeeded. The AI credit balance comes from the CLI's read-only `-p /credits --output-format json` | Live query / Session data |
 | Ollama Cloud | `GET ollama.com/api/balance`, signed with the device key `~/.ollama/id_ed25519`, or `OLLAMA_API_KEY` as a Bearer token | Live query |
 | Ollama local | HTTP only: `127.0.0.1:11434/api/version` and `/api/ps`. The `ollama` CLI is never run | Local running / Local stopped |
 
@@ -121,6 +121,9 @@ Rules it keeps:
 - A missing window is unknown, never 0% or 100%. A window whose reset time has passed shows `Reset · awaiting data` (Korean: `리셋됨 · 새 값 대기`) instead of the old value.
 - A statusline re-run that repeats the same values does not make old data look fresh. Sessions on the same account merge so an idle older session cannot pull usage backwards.
 - A failed poll keeps the last good values with their original time. Network sources are read automatically every 5 minutes, Claude Code every 15 minutes (HTTP 429 was observed while running on a 5-minute cadence); a manual refresh reads at once, at most once a minute, and restarts the automatic clock; a 429 `Retry-After` is honored by both.
+- Credits beyond the plan appear in the popup only, and a reported zero, no credits, and an unreadable value read differently:
+  - Claude Code: `Extra usage on` with the amount used and the monthly limit, `Extra usage credits none` when the service says the account is out of credits, `Extra usage off (balance not reported)` when it is off for any other reason, or `Extra usage unknown (not reported)`. When it is off or out of credits, the amounts appear only if something was spent. It comes with the usage answer, so there is no extra request. No remaining balance is shown, because none has been seen in that answer; the monthly limit is not a balance.
+  - Antigravity: `AI credits 1,234` (a credit count, not money; `0` when the CLI reports zero), or `AI credits unavailable (could not be read)`. A failed credit read leaves the usage windows as they are.
 - The context row shows only for the focused terminal running Claude Code or agy. Codex context is not shown.
 - Captures are whitelisted: no transcript paths, prompt ids, emails, titles, token or cost counts, account ids or auth headers. Only the folder name of the working directory is kept and session ids are hashed.
 
@@ -138,6 +141,7 @@ You can always switch back to Herdr's layout with `ctrl-shift-l` or `herdr-app d
 ### Limits
 
 - Direct subscription queries need a valid local login and the Herdr usage bar open. They run without an agent terminal. Where direct queries are unavailable, session captures retain their original observation time and can become stale.
+- Antigravity's AI credits are the personal Google AI credits that the CLI's `/credits` reports; credits an organization manages in Google Workspace are not covered. `/credits` is sent only right after the CLI has answered `/usage` as a command (1.1.11 or newer), so an older CLI never takes it as a prompt.
 - The Ollama device-key signature for `/api/balance` is undocumented; the documented way is an API key. If it stops working, set `OLLAMA_API_KEY` in the environment Herdr runs with.
 - A project-level `.claude/settings*.json` with its own `statusLine`, or a Claude config folder the installer did not wrap, adds no data.
 - If agy prints nothing in `stack_with_default` mode, it may add a blank line under its built-in line.
@@ -158,7 +162,7 @@ On macOS/Linux, run the command above. On Windows run `node --test test/parse.te
 
 ## 한국어
 
-하단 바는 Herdr 기본 `workspace-status`가 보여 주는 것(기기, 브랜치, 에이전트 수, "needs you", 명령 팔레트 안내)을 그대로 두고, 오른쪽에 사용량 창마다 남은 비율을 더합니다. 클릭하거나 `herdr-app do gun-usage-bar.open`을 실행하면 모든 창의 남은·사용 비율, 리셋 시각, 값을 받은 시각과 수동 새로고침(`r`)이 있는 팝업이 열립니다. 화면 문구는 영어나 한국어입니다([표시 언어](#표시-언어) 참고).
+하단 바는 Herdr 기본 `workspace-status`가 보여 주는 것(기기, 브랜치, 에이전트 수, "needs you", 명령 팔레트 안내)을 그대로 두고, 오른쪽에 사용량 창마다 남은 비율을 더합니다. 클릭하거나 `herdr-app do gun-usage-bar.open`을 실행하면 모든 창의 남은·사용 비율, 리셋 시각, 값을 받은 시각, 서비스가 알려 주는 플랜 외 크레딧과 수동 새로고침(`r`)이 있는 팝업이 열립니다. 화면 문구는 영어나 한국어입니다([표시 언어](#표시-언어) 참고).
 
 데몬, launchd 작업, 모델 호출, 새 API 키가 없습니다. npm 패키지도 필요 없습니다.
 
@@ -238,11 +242,16 @@ Windows 설치기는 기본 native/npm Codex 설치의 `codex.exe`를 찾습니�
 
 - Codex: 짧게 띄운 `codex app-server`의 `account/rateLimits/read`(15초 제한, 끝나면 프로세스 그룹 종료). 실패하면 최근 `$CODEX_HOME/sessions` 기록의 최신 `rate_limits` 이벤트와 그 이벤트 시각
 - Claude Code: 기존 로컬 OAuth 로그인(Claude Code와 같은 방식으로 고른 현재 사용자의 macOS Keychain 항목, 또는 자격 증명 파일)으로 구독 사용량을 직접 조회. statusLine 값은 예비 경로와 컨텍스트 표시에 사용
-- Antigravity: 공식 CLI의 읽기 전용 `-p /usage --output-format json`으로 모델 호출 없이 한도를 새로 조회. 마지막으로 성공한 조회가 표시할 한도 목록을 정하므로, 조회에 없는 한도를 세션 값으로 채우지 않습니다. 예를 들어 Argon이 Gemini 공유 한도에 포함된 계정에서는 세션에 남은 예전 별도 Argon 주간 한도를 표시하지 않습니다. 직접 조회가 한 번도 성공하지 않았을 때는 statusLine이 예비 경로
+- Antigravity: 공식 CLI의 읽기 전용 `-p /usage --output-format json`으로 모델 호출 없이 한도를 새로 조회. 마지막으로 성공한 조회가 표시할 한도 목록을 정하므로, 조회에 없는 한도를 세션 값으로 채우지 않습니다. 예를 들어 Argon이 Gemini 공유 한도에 포함된 계정에서는 세션에 남은 예전 별도 Argon 주간 한도를 표시하지 않습니다. 직접 조회가 한 번도 성공하지 않았을 때는 statusLine이 예비 경로. AI 크레딧 잔액은 CLI의 읽기 전용 `-p /credits --output-format json`에서 받습니다
 - Ollama Cloud: 기기 키 `~/.ollama/id_ed25519`로 서명하거나 `OLLAMA_API_KEY`를 Bearer로 보낸 `GET ollama.com/api/balance`
 - Ollama 로컬: HTTP만 사용(`127.0.0.1:11434`). `ollama` CLI는 실행하지 않습니다.
 
 없는 값은 0%나 100%가 아니라 알 수 없음으로, 리셋 시각이 지난 값은 `리셋됨 · 새 값 대기`(영어: `Reset · awaiting data`)로 표시합니다. 조회가 실패하면 마지막 정상값과 원래 시각을 유지합니다. 네트워크 자동 조회는 5분, Claude Code는 15분 간격입니다(5분 간격으로 실행하는 동안 HTTP 429가 관찰됨). 수동 새로고침은 바로 조회하되 1분에 한 번까지이고 자동 조회 간격을 다시 시작하며, 자동·수동 모두 429 `Retry-After`를 따릅니다. 수집값은 허용 목록만 남기므로 기록 경로, 프롬프트 ID, 이메일, 제목, 토큰·비용, 계정 ID, 인증 헤더가 없습니다. 작업 폴더는 이름만, 세션 ID는 해시로 남깁니다.
+
+플랜 외 크레딧은 팝업에만 표시하며, 보고된 0, 크레딧 없음, 조회 불가를 서로 다르게 적습니다.
+
+- Claude Code: `추가 사용 켜짐`(사용액과 월 한도), 서비스가 크레딧 소진이라고 알리면 `추가 사용 크레딧 없음`, 다른 이유로 꺼져 있으면 `추가 사용 꺼짐 (잔액 정보 없음)`, 정보가 없으면 `추가 사용 알 수 없음 (응답에 정보 없음)`. 꺼져 있거나 크레딧이 없을 때는 사용액이 있을 때만 금액을 붙입니다. 사용량 응답에 함께 오므로 추가 요청이 없습니다. 이 응답에서 남은 잔액이 확인된 적이 없어 잔액은 표시하지 않으며, 월 한도는 잔액이 아닙니다.
+- Antigravity: `AI 크레딧 1,234`(금액이 아닌 크레딧 수, CLI가 0을 보고하면 `0`) 또는 `AI 크레딧 조회 불가`. 크레딧 조회가 실패해도 사용량 한도는 그대로 표시합니다.
 
 ### 제거
 
@@ -258,6 +267,7 @@ node uninstall.mjs --keep-files  # statusLine만 되돌림
 ### 한계
 
 - 직접 조회에는 유효한 로컬 로그인과 열린 Herdr 사용량 표시줄이 필요합니다. 에이전트 터미널은 열지 않아도 됩니다. 직접 조회가 불가능하면 세션 수신값의 원래 시각을 유지하며 오래된 값으로 표시합니다.
+- Antigravity AI 크레딧은 CLI의 `/credits`가 알려 주는 개인 Google AI 크레딧입니다. 조직이 Google Workspace에서 관리하는 크레딧은 포함하지 않습니다. `/credits`는 CLI가 `/usage`를 명령으로 처리해 답한 직후(1.1.11 이상)에만 보내므로, 옛 CLI가 프롬프트로 받아들이는 일이 없습니다.
 - Ollama 기기 키 서명 방식은 공개 문서에 없습니다. 동작하지 않으면 Herdr가 실행되는 환경에 `OLLAMA_API_KEY`를 설정합니다.
 - 프로젝트의 `.claude/settings*.json`에 별도 `statusLine`이 있거나 설치기가 감싸지 않은 Claude 설정 폴더를 쓰는 세션은 값을 보내지 않습니다.
 

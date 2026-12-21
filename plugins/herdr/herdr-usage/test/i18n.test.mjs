@@ -7,7 +7,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { LANG, LANGS, strings, windowName, groupName, sourceMessage, codesFromKorean, MESSAGE_CODES } from "../mod/shared/i18n.js";
+import { LANG, LANGS, strings, windowName, groupName, sourceMessage, codesFromKorean, extraCreditLines, MESSAGE_CODES } from "../mod/shared/i18n.js";
 import { ago, until, windowState, shortLabel, statusText, methodText } from "../mod/shared/fmt.js";
 import { MESSAGES_KO, koText, msg } from "../lib/messages.mjs";
 import { accountSource, applyPoll } from "../lib/snapshot.mjs";
@@ -239,6 +239,37 @@ test("i18n: snapshots carry codes for new state and keep message_ko; older state
   const r3 = accountSource("claude", first, [cap], true, 310);
   assert.deepEqual(r3.message_codes, ["claude_auth", "showing_last_session"]);
   assert.equal(koText(r3.message_codes, "claude"), r3.message_ko);
+});
+
+test("i18n: extra credit lines tell a balance, zero, none, off and unreadable apart", () => {
+  const both = (g) => [extraCreditLines(g, "en"), extraCreditLines(g, "ko")];
+  const ai = (c) => both({ ai_credits: c }).flat();
+  assert.deepEqual(ai({ status: "ok", remaining: 1234567.891 }), ["AI credits 1,234,567.89", "AI 크레딧 1,234,567.89"]);
+  assert.deepEqual(ai({ status: "ok", remaining: 0 }), ["AI credits 0", "AI 크레딧 0"]);
+  assert.deepEqual(ai({ status: "unavailable" }), ["AI credits unavailable (could not be read)", "AI 크레딧 조회 불가"]);
+  const extra = (x) => both({ extra_usage: x }).flat();
+  assert.deepEqual(extra({ state: "on", used: "12.34", limit: "50.00", currency: "USD" }),
+    ["Extra usage on · 12.34 USD used / 50.00 USD monthly limit", "추가 사용 켜짐 · 12.34 USD 사용 / 월 한도 50.00 USD"]);
+  assert.deepEqual(extra({ state: "on", used: "0.00", limit: null, currency: "USD" }), ["Extra usage on · 0.00 USD used", "추가 사용 켜짐 · 0.00 USD 사용"]);
+  // The limit of an account without credits is not shown next to nothing spent.
+  assert.deepEqual(extra({ state: "none", used: "0.00", limit: "50.00", currency: "USD" }), ["Extra usage credits none", "추가 사용 크레딧 없음"]);
+  assert.deepEqual(extra({ state: "off", used: null, limit: null, currency: null }), ["Extra usage off (balance not reported)", "추가 사용 꺼짐 (잔액 정보 없음)"]);
+  assert.deepEqual(extra({ state: "unknown" }), ["Extra usage unknown (not reported)", "추가 사용 알 수 없음 (응답에 정보 없음)"]);
+  // Snapshots and collector state from 0.1.8, and the other sources, have no such line.
+  assert.deepEqual(both({ windows: [], credits: null, balance_usd: null }), [[], []]);
+});
+
+test("i18n: extra credits survive a failed poll and the merge with session windows", () => {
+  const usage = { seven_day: { utilization: 20 }, extra_usage: { is_enabled: false, disabled_reason: "out_of_credits" } };
+  const { key } = accountOf("claude", {});
+  const groups = groupsFromUsage(usage, { dir: path.join(os.homedir(), ".claude"), observed: 200 });
+  const good = applyPoll(null, { status: "ok", method: "oauth-api", groups, ...msg(["live"]) }, 200);
+  const cap = { source: "claude", account: key, account_label: "기본", quota_observed_at: 100, seen_at: 100,
+    quota: { windows: [{ id: "five_hour", used_percent: 10, remaining_percent: 90, resets_at: 5000 }] } };
+  const st = { claude: applyPoll(good, { status: "error", method: "oauth-api", groups: [], ...msg(["claude_failed"]) }, 300) };
+  const r = accountSource("claude", st, [cap], true, 310);
+  assert.equal(r.groups[0].windows.length, 2);
+  assert.equal(r.groups[0].extra_usage.state, "none");
 });
 
 test("i18n: every English string the mods can show is free of Korean, and the mods hold no literal text", () => {

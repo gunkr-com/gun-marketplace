@@ -57,6 +57,9 @@ const S = {
     spend: (used, reset) => `Spend limit ${used != null ? `${used} used` : "unknown"}${reset ? ` · resets ${reset}` : ""}`,
     credits: (c) => `Credits ${c.unlimited ? "unlimited" : c.has_credits ? c.balance ?? "available" : "none"}`,
     purchased: (b) => `Purchased balance $${b}`,
+    aiCredits: (n) => `AI credits ${n ?? "unavailable (could not be read)"}`,
+    extraUsage: { on: "Extra usage on", off: "Extra usage off (balance not reported)", none: "Extra usage credits none", unknown: "Extra usage unknown (not reported)" },
+    extraSpent: (used, limit) => ` · ${used} used${limit != null ? ` / ${limit} monthly limit` : ""}`,
     localUnknown: "Local status unknown",
     localRunning: (models) => `Local running · ${models.length ? `loaded: ${models.join(", ")}` : "no models loaded"} (local models have no limits)`,
     localStopped: "Local stopped",
@@ -109,6 +112,9 @@ const S = {
     spend: (used, reset) => `지출 한도 ${used != null ? `${used} 사용` : "알 수 없음"}${reset ? ` · 리셋 ${reset}` : ""}`,
     credits: (c) => `크레딧 ${c.unlimited ? "무제한" : c.has_credits ? c.balance ?? "있음" : "없음"}`,
     purchased: (b) => `구매 잔액 $${b}`,
+    aiCredits: (n) => `AI 크레딧 ${n ?? "조회 불가"}`,
+    extraUsage: { on: "추가 사용 켜짐", off: "추가 사용 꺼짐 (잔액 정보 없음)", none: "추가 사용 크레딧 없음", unknown: "추가 사용 알 수 없음 (응답에 정보 없음)" },
+    extraSpent: (used, limit) => ` · ${used} 사용${limit != null ? ` / 월 한도 ${limit}` : ""}`,
     localUnknown: "로컬 상태 모름",
     localRunning: (models) => `로컬 실행 중 · ${models.length ? `로드됨: ${models.join(", ")}` : "로드된 모델 없음"} (로컬 모델은 한도 없음)`,
     localStopped: "로컬 꺼짐",
@@ -308,6 +314,31 @@ export function groupName(g, lang = LANG) {
   const marked = g?.label_key === "default" || g?.key === "agy-default";
   if (marked && (g.label == null || DEFAULT_LABELS.includes(g.label))) return strings(lang).defaultAccount;
   return g?.label ?? null;
+}
+
+// ---- Extra credits -----------------------------------------------------------
+
+/** 1234 -> "1,234"; at most two decimals. */
+const grouped = (n) => {
+  const [int, dec] = String(Math.round(n * 100) / 100).split(".");
+  return int.replace(/\B(?=(\d{3})+(?!\d))/g, ",") + (dec ? `.${dec}` : "");
+};
+
+/** Lines for credits beyond the plan (Claude extra usage, Antigravity AI credits).
+ *  Snapshots from before 0.1.9 have neither field and get no line. */
+export function extraCreditLines(g, lang = LANG) {
+  const L = strings(lang);
+  const lines = [];
+  const x = g?.extra_usage;
+  if (x) {
+    const money = (v) => (v != null ? `${v} ${x.currency}` : null);
+    // An unused limit on an account that cannot use it would read like a balance.
+    const spent = x.used != null && (x.state === "on" || Number(x.used) > 0);
+    lines.push((L.extraUsage[x.state] ?? L.extraUsage.unknown) + (spent ? L.extraSpent(money(x.used), money(x.limit)) : ""));
+  }
+  const c = g?.ai_credits;
+  if (c) lines.push(L.aiCredits(c.status === "ok" && typeof c.remaining === "number" ? grouped(c.remaining) : null));
+  return lines;
 }
 
 // ---- Times -------------------------------------------------------------------
