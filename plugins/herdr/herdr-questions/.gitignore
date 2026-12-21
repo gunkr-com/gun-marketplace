@@ -1,0 +1,6 @@
+node_modules/
+*.log
+.DS_Store
+# written by herdr-app check / gpui-shell; never published or installed
+/mod/*/gpui-kit.d.ts
+/mod/*/jsconfig.json

@@ -1,0 +1,14 @@
+{
+  "name": "herdr-questions",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "description": "A Herdr badge and dialog for open Codex questions, answered straight into the session that asked",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  }
+}
