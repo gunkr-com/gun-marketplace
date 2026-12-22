@@ -26,6 +26,8 @@ PLACEHOLDER = "› Ask Codex to do anything"
 FOOTER = 4  # the prompt sits within the last 4 lines: prompt, blank, two status lines
 WRAPPED_FOOTER = 8  # with the placeholder shown, a narrow terminal may wrap the status lines
 DIALOG = ("›", "•", "╭", "│", "╰", "┌", "└", "esc to cancel")  # lines that are never part of the status
+# Lines that belong to a dialog or a choice, wherever they are.
+CHOICE = re.compile(r"\besc to |\benter to |\bpress enter\b|\[y/n\]|^\s*[›❯>]?\s*\d+[.)]\s", re.IGNORECASE)
 # A Herdr message is the whole prompt, typed by herdr-core: `<hc from="t7[ name]"[ reach="..."]>body</hc>`.
 ENVELOPE = re.compile(r'\A<hc from="(t[0-9a-z]+)(?: ([^"\n]+))?"(?: reach="[^"\n]*")?>([\s\S]*)</hc>\Z')
 # herdr-core's own notes to a direct parent about a child: exited, blocked, or hit an error.
@@ -56,6 +58,15 @@ STARTUP_GRACE = 5.0
 # that proof and Codex working, such a turn shares the startup wait's own deadline instead.
 PENDING_TURN_WAIT = 10.0
 TURN_FLUSH = 1.0  # after a held message is recorded, how long Codex may take to write its turn's task_complete
+TEXT_APPEARED = "Text appeared in the composer"
+NO_FRESH_FOOTER = "No fresh, empty prompt after /clear (no prompt in the footer)"
+# What a passing frame may look like before passing_lines() decides whether it can be one.
+PASSING = {TEXT_APPEARED, NO_FRESH_FOOTER} | {f"No fresh, empty prompt after /clear ({s})" for s in ("unreadable",)}
+REDRAW_WAIT = 2.0  # seconds such a frame at the fresh, empty prompt may last before the switch stops
+MAX_REDRAWS = 2  # such frames waited out per handoff, all within the wait's own limit; the next one is final
+START_WAIT = 60.0  # after the receipt: how long the switch watches for the first sign of work in the receiving chat
+RESTART_WAIT = 30.0  # the same after its one start prompt, which the prompt hook accepts only this long
+TEXT_TRACE = 3.0  # seconds a switch that stopped at such text logs whether it stays (never what it says)
 SETTLE = 2.0  # seconds the fresh chat must stay idle with an empty prompt before the continuation
 # Submitted as the whole prompt, this reaches the model and arms a handoff (and a Goal transfer) right away.
 NOW = {"handoff now", "핸드오프 지금"}
@@ -2399,6 +2410,37 @@ def composer_text(screen):
     return "" if COMPOSER.fullmatch(prompt) else prompt[1:].strip()
 
 
+# What a terminal answers to a query (colors, cursor position, device attributes), had it reached the prompt as text.
+TERMINAL_REPLY = re.compile(r"\]\d+;(?:rgba?:|\?)|\[\??\d+(?:;\d+)*[cRnu]")
+
+
+def text_shape(screen):
+    """The kind of text composer_text() sees (or where the placeholder went), for the log: always one of these fixed phrases, never the text."""
+    if screen is None:
+        return None
+    found = footer_prompt(screen)
+    if found is None:
+        shown = any(line.rstrip() == PLACEHOLDER for line in screen.splitlines())
+        return "the placeholder is on screen, but not as the footer's prompt" if shown else None
+    if not composer_text(screen):
+        return None
+    prompt, below = found
+    text = prompt[1:].strip()
+    if prompt.rstrip() == PLACEHOLDER:
+        return "the placeholder with a line directly beneath it"
+    if prompt.startswith(PLACEHOLDER):
+        return "the placeholder with more on its line"
+    if not text:
+        return "a bare prompt with a line directly beneath it"
+    if text.startswith("<hc"):
+        return "a Herdr message"
+    if text.startswith("[Pasted Content"):
+        return "a collapsed paste"
+    if TERMINAL_REPLY.search(text):
+        return "what looks like a terminal reply"
+    return "other text, several lines" if below.strip() else "other text, one line"
+
+
 def active_status(info):
     status = info.get("status") or {}
     return status.get("state") if status.get("app") == "codex" else None
@@ -2995,6 +3037,9 @@ def fresh_chat_problem(view, state, record, old_screen, cleared_turn, echo, cach
         draft = composer_text(screen) if screen is not None else None
         if shown in {"old screen", "blank"} or (draft and "/clear".startswith(draft)):
             return None
+        if status in {"idle", "done", "working"} and (
+                shown == "unreadable" or (shown == "no prompt in the footer" and header_only(screen))):
+            return None  # the fresh chat drew its header first; its prompt must still show and settle
     elif status not in {"working", "idle"} and not (history_ok and status == "done"):
         # After a held worker message Codex ends that empty turn and reports done, not idle.
         return f"The fresh chat reported {status}"
@@ -3004,10 +3049,10 @@ def fresh_chat_problem(view, state, record, old_screen, cleared_turn, echo, cach
         draft = composer_text(screen) or ""
         if draft.startswith("<hc"):
             return None  # Herdr is pasting a worker message; its hook decides
-        return "Text appeared in the composer"
+        return TEXT_APPEARED
     if shown == "no prompt in the footer" and status == "working":
         if screen is not None and draft_above_footer(screen, old_screen):
-            return "Text appeared in the composer"
+            return TEXT_APPEARED
         if startup or turns == "pending":
             return None
         return "The fresh chat stayed busy without a prompt in the footer"
@@ -3021,14 +3066,83 @@ def fresh_turns(record, state, since):
     return None if since is None else (lambda: fresh_chat_turns(record, state, since))
 
 
+def status_lines(screen):
+    """The lines beneath the footer's prompt line, blank ones left out."""
+    lines = [line.rstrip() for line in screen.rstrip().splitlines()]
+    index = footer_index(lines)
+    return set() if index is None else {line for line in lines[index + 1:] if line}
+
+
+def passing_lines(screen, before):
+    """Whether `screen` can be a passing frame of the fresh screen `before`, whose prompt was empty: None when it
+    cannot, else the lines beneath the prompt that only a status line of the next whole screen can explain.
+
+    Two shapes only: nothing to see because Herdr reports the read incomplete, or the exact placeholder (which Codex
+    shows only at an empty prompt) in place, every line above it unchanged, and beneath it status lines, moved,
+    repeated or renewed. Any line beneath it that `before` did not show there has to be confirmed later; one at a
+    prompt or in a dialog never passes. Nor does a blank or partly drawn screen: a manual /clear or /new looks so."""
+    if before is None or composer_text(before) != "":
+        return None
+    old = [line.rstrip() for line in before.rstrip().splitlines()]
+    index = footer_index(old)
+    dialog = lambda line: line.strip().startswith(DIALOG) or CHOICE.search(line)
+    if index is None or old[index] != PLACEHOLDER or any(dialog(line) for line in old[index + 1:]):
+        return None
+    if screen is None:
+        return set()
+    new = [line.rstrip() for line in screen.rstrip().splitlines()]
+    beneath = {line for line in new[index + 1:] if line}
+    if new[:index + 1] != old[:index + 1] or len(new) - index - 1 > WRAPPED_FOOTER or any(dialog(line) for line in beneath):
+        return None
+    return beneath - status_lines(before)
+
+
+def header_only(screen):
+    """Whether a first frame after /clear that has no prompt in its footer shows none at all (nor a dialog's choice):
+    no `›` line, not even a bare one that a draft may continue beneath, but the typed /clear or a Herdr message."""
+    typed = [line.strip()[1:].strip() for line in screen.splitlines() if line.strip().startswith("›")]
+    return not any(CHOICE.search(line) for line in screen.splitlines()) and all(
+        text and ("/clear".startswith(text) or text.startswith("<hc")) for text in typed)
+
+
+def steady(view, before, cleared_turn):
+    """Whether Herdr still reports what it did at `before`: the same status, turn and status time, or Codex's one
+    startup period ended in between (working at the turn of /clear, then idle one turn later)."""
+    if view is None or before is None or view[0] not in {"idle", "working"}:
+        return False
+    return view[:3] == before[:3] or (
+        before[0] == "working" and before[1] == cleared_turn and view[0] == "idle" and view[1] == cleared_turn + 1)
+
+
+def following(view, before, cleared_turn):
+    """Whether a view right after /clear can follow the header-only frame `before` in the same chat: steady, or at the
+    same turn from /clear's own `done` or idle on to Codex starting up. Only a startup seen working may end."""
+    return steady(view, before, cleared_turn) or (
+        view[1] == before[1] and (view[0] == "working" or (before[0] == "done" and view[0] == "idle")))
+
+
+def passing_frame(view, before, cleared_turn):
+    """passing_lines() of a view Herdr reports as steady; while Codex is still working, only an unreadable one."""
+    if not steady(view, before, cleared_turn) or (view[0] == "working" and view[3] is not None):
+        return None
+    return passing_lines(view[3], before[3])
+
+
 def await_fresh_chat(record, state, old_screen, cleared_turn, cache, rebased=False, held_base=0, history_ok=False,
-                     since=None):
+                     since=None, before=None, frame=None, began=None):
     """Return (turn, status time, screen) once the fresh chat has stayed idle at an empty prompt.
+
+    `before`: the last view of the fresh, empty prompt in this wait; a passing frame of it (passing_lines) is waited
+    out, never sent into: that very prompt must come back, at a steady Herdr turn and status time, with every
+    unknown line now one of its status lines, and then settle from the start. Passed in with `frame`, they are the
+    settled view and the passing frame the recheck before the continuation just saw, within what is left of the
+    wait that `began` then. Such a frame never adds time or attempts: once one was waited out, a wait that runs
+    out is final.
 
     `rebased`: a later attempt in the same fresh chat (after a held worker message or a continuation
     that provably never arrived); the Herdr turn was re-read and there is no redraw echo any more.
     """
-    start = time.monotonic()
+    start = time.monotonic() if began is None else began
     evidence = prompt_hook_evidence(state, record)
     # Without proof that the takeover hook runs in this process, a long busy startup is not trusted.
     limit = startup_wait() if evidence else 12.0
@@ -3038,6 +3152,9 @@ def await_fresh_chat(record, state, old_screen, cleared_turn, cache, rebased=Fal
     log(f"waiting up to {limit:g}s for the fresh chat (prompt hook evidence: {'yes' if evidence else 'no'}"
         + (", same fresh chat as the previous attempt" if rebased else "") + ")")
     settled = shown = None
+    # A wait that starts from a settled view starts inside its redraw: only that very prompt may come back.
+    redraw = {"at": time.monotonic(), "view": frame, "lines": passing_lines(frame[3], before[3])} if frame else None
+    unseen = None  # the first idle frame after /clear that showed no prompt yet
     echo = not rebased  # until Codex has redrawn: closed after CLEAR_ECHO or at the first fresh prompt
     startup = not rebased  # until the first fresh prompt, at most STARTUP_GRACE
     while True:
@@ -3046,13 +3163,52 @@ def await_fresh_chat(record, state, old_screen, cleared_turn, cache, rebased=Fal
         view = look(record)
         summary = describe(view, old_screen, history_ok)
         if summary != shown:
-            log(f"+{elapsed:.1f}s after /clear: {summary}")
+            shape = text_shape(view[3]) if view is not None else None
+            log(f"+{elapsed:.1f}s after /clear: {summary}" + (f" ({shape})" if shape else ""))
             shown = summary
         fresh = view is not None and prompt_state(view[3], old_screen, history_ok) == "fresh"
         echo = echo and elapsed < CLEAR_ECHO and not fresh
         startup = startup and elapsed < STARTUP_GRACE and not fresh
         problem = fresh_chat_problem(view, state, record, old_screen, cleared_turn, echo, cache, history_ok, startup,
                                      since, deadline)
+        if not problem and not fresh and (unseen or view[0] != "working") and prompt_state(
+                view[3], old_screen, history_ok) == "no prompt in the footer":
+            if unseen and not following(view, unseen, cleared_turn):
+                problem = "The fresh chat changed before its first prompt showed"
+            unseen = view
+        elif not problem and fresh and unseen:
+            if not following(view, unseen, cleared_turn):
+                problem = "The fresh chat changed before its first prompt showed"
+            unseen = None
+        # Steady since the previous frame, a frame of the last whole prompt.
+        lines = passing_frame(view, redraw["view"][:3] + before[3:] if redraw else before, cleared_turn) \
+            if problem in PASSING else None
+        if lines is not None:
+            # Everything but the screen was just checked. Nothing is sent meanwhile.
+            if redraw is None and cache.get("redraws", 0) < MAX_REDRAWS:
+                cache["redraws"] = cache.get("redraws", 0) + 1
+                redraw = {"at": time.monotonic(), "view": view, "lines": set()}
+                log(f"+{elapsed:.1f}s after /clear: a passing frame of the empty prompt; waiting up to {REDRAW_WAIT:g}s "
+                    "for the whole prompt")
+            if redraw and time.monotonic() - redraw["at"] < REDRAW_WAIT and elapsed < limit:
+                redraw.update(view=view, lines=redraw["lines"] | lines)
+                settled = None
+                time.sleep(POLL)
+                continue
+        # A Herdr message being pasted, or a turn whose prompt hook has not decided yet, is no judgement on the redraw:
+        # the guard stays armed and the hook holds it (then the retry below) or cancels, as without a redraw.
+        arriving = cache.get("turns") == "pending" or (
+            view is not None and view[3] is not None and (composer_text(view[3]) or "").startswith("<hc"))
+        if redraw and not problem and not arriving:
+            if not steady(view, redraw["view"], cleared_turn) or not fresh \
+                    or screen_identity(view[3]) != screen_identity(before[3]):
+                # Final too, unless the prompt hook records within its usual moment that it held a worker message.
+                problem = "The fresh chat changed instead of showing the same empty prompt again after a passing frame"
+            elif redraw["lines"] - status_lines(view[3]):
+                problem = TEXT_APPEARED  # a line that is no status line of the prompt: perhaps an erased draft
+            else:
+                redraw = None
+                log(f"+{elapsed:.1f}s after /clear: the same empty prompt is back; it must settle again from the start")
         if problem:
             message = f"{problem} {elapsed:.1f}s after /clear ({summary})."
             if not may_be_held(problem):
@@ -3063,19 +3219,23 @@ def await_fresh_chat(record, state, old_screen, cleared_turn, cache, rebased=Fal
             else:
                 until = deadline if view is not None and view[0] == "working" else None
             settle_change(state, record, held_base, "post-clear", message, fresh_turns(record, state, since), until)
+        if fresh:
+            before = view
         pending = cache.get("turns") == "pending"  # a prompt is on its way to its hook: never settle meanwhile
         if (view[0] == "idle" or (history_ok and view[0] == "done")) and fresh and not pending:
             if settled is None or settled[0] != view[1:]:
                 settled = (view[1:], now)
             elif now - settled[1] >= SETTLE:
                 log(f"+{elapsed:.1f}s after /clear: fresh chat settled at an empty, idle prompt")
+                cache["settled"] = view
                 return view[1:]
         else:
             settled = None
         if elapsed >= limit:
             message = f"The fresh chat did not settle at an idle prompt within {limit:g}s after /clear ({summary})."
-            # Never retried while a fresh-chat turn is still open: its prompt could still land.
-            if view[0] in {"working", "idle"} and view[3] is not None and composer_text(view[3]) == "" and not pending:
+            # Never retried while a fresh-chat turn is still open: its prompt could still land. Nor after a redraw.
+            if view[0] in {"working", "idle"} and view[3] is not None and composer_text(view[3]) == "" and not pending \
+                    and not cache.get("redraws"):
                 raise Retryable(message, "post-clear")
             raise RuntimeError(message)
         time.sleep(POLL)
@@ -3503,7 +3663,7 @@ def switch_chat(state):
     terminal = record["terminal"]
     lock_path = state.parent.parent / f"{terminal}.lock"
     fd = os.open(lock_path, os.O_WRONLY | os.O_CREAT, 0o600)
-    failure = None
+    failure, delivered = None, False
     with os.fdopen(fd, "w") as lock:
         try:
             try:
@@ -3519,6 +3679,7 @@ def switch_chat(state):
             if guard_busy(state, record):
                 raise RuntimeError(f"Another pending handoff holds terminal {terminal}; this one was not switched.")
             switch_locked(record, state)
+            delivered = True
         except BaseException as error:
             contended = "Another handoff is switching" in str(error)
             # Close before disarming, so a late continuation always meets .closed or the guard. Under the note
@@ -3535,6 +3696,7 @@ def switch_chat(state):
                 set_phase(state, "delivered")
                 if isinstance(error, Exception):
                     return
+                delivered = False  # nothing more to do on the way out
                 raise  # an interrupt still ends the process, but a received handoff reports no failure
             # Another handoff owns the terminal (lock or pending guard): no notice that could reach its chats.
             quiet = contended or "Another pending handoff holds" in str(error)
@@ -3546,11 +3708,25 @@ def switch_chat(state):
             if failure is None or not failure[1]:
                 disarm_guard(state, record)
             lock.close()  # released before any notice is typed into the terminal
-            if failure is not None and not failure[1]:
+            if delivered:
                 try:
-                    announce_failure(state, record)
+                    check_start(record, state)
+                except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError) as error:
+                    log(f"start check stopped ({type(error).__name__})")  # the handoff itself was delivered
+            if failure is not None and not failure[1]:
+                announced = False
+                try:
+                    announced = announce_failure(state, record)
                 except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
                     log(f"failure notice kept for the next hook ({type(error).__name__}: {error})")
+                if announced:
+                    # Sent only into an empty prompt; from here the screen shows the notice, not that text.
+                    log("the prompt was already empty when the failure notice was sent; no text trace")
+                elif TEXT_APPEARED in str(failure[0]) or NO_FRESH_FOOTER in str(failure[0]):
+                    try:
+                        trace_text(record)
+                    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+                        log(f"text trace stopped ({type(error).__name__})")
 
 
 def report_failure(state, record, error):
@@ -3618,8 +3794,10 @@ def announce_failure(state, record):
     if not info or active_status(info) != "idle":
         return skip(f"status {active_status(info) if info else 'gone'}")
     screen = read_screen(terminal)
-    if screen is None or composer_text(screen) != "" or record["nonce"] in screen:
-        return skip("the composer is not empty or the screen is unreadable")
+    if screen is None:
+        return skip("the screen is unreadable")
+    if composer_text(screen) != "" or record["nonce"] in screen:
+        return skip(f"the composer is not empty: {text_shape(screen) or 'no empty prompt in the footer'}")
     turn = info.get("turn")
     if clear.get("typed_at") is None:
         if old_chat_turns(record, state)[0] not in {"same", "held"}:
@@ -3643,6 +3821,32 @@ def announce_failure(state, record):
         return skip(f"hc send failed: {type(error).__name__}")
     log(f"failure notice sent: {json.dumps(sent)}")
     return True
+
+
+def trace_text(record, seconds=TEXT_TRACE):
+    """After a switch stopped at text in the composer: log for a moment whether that text stays, changes or goes.
+    Read-only and after the guard and lock were released, so it decides nothing; only text_shape() is logged."""
+    start = time.monotonic()
+    last = None
+    while True:
+        info = terminal_info(record["terminal"], record["cwd"], record["pid"])
+        if not info:
+            log("text trace: the terminal no longer runs the original Codex")
+            return
+        screen = read_screen(record["terminal"])
+        text = composer_text(screen) if screen is not None else None
+        seen = (prompt_state(screen, None), text)
+        elapsed = time.monotonic() - start
+        if seen != last:
+            changed = bool(last and last[1] and text)
+            shape = text_shape(screen)
+            log(f"text trace +{elapsed:.1f}s: {seen[0]}" + (f" ({shape})" if shape else "")
+                + ("; the text changed" if changed else ""))
+            last = seen
+        if elapsed >= seconds:
+            log(f"text trace ended after {elapsed:.1f}s")
+            return
+        time.sleep(POLL)
 
 
 def notice_hook(payload, root, terminal):
@@ -3816,11 +4020,22 @@ def post_clear(record, state, context):
     cache = context.setdefault("cache", {})
     # Chats created since just before /clear: the fresh chat's rollout, once its first turn starts.
     since = (ledger.get("clear") or {}).get("intent_at") or typed_at
+    began = time.monotonic()
     settled = await_fresh_chat(record, state, old_screen, cleared_turn, cache, rebased, held_base, history_ok, since)
+    settled_view = cache.pop("settled", None)  # with its own status: at `done` (after a held message) no frame passes
     set_stage(state, "fresh-ready")
     # Final recheck immediately before the continuation; a read Herdr reports incomplete is read again, briefly.
     view = ready_view(record)
     problem = fresh_chat_problem(view, state, record, old_screen, cleared_turn, False, cache, history_ok, since=since)
+    if problem in PASSING and cache.get("redraws", 0) < MAX_REDRAWS \
+            and passing_frame(view, settled_view, cleared_turn) is not None:
+        # A passing frame at this very moment: the whole wait and this recheck run once more.
+        cache["redraws"] = cache.get("redraws", 0) + 1
+        log("ready check: a passing frame of the empty prompt; settling again")
+        settled = await_fresh_chat(record, state, old_screen, cleared_turn, cache, True, held_base, history_ok, since,
+                                   settled_view, view, began)
+        view = ready_view(record)
+        problem = fresh_chat_problem(view, state, record, old_screen, cleared_turn, False, cache, history_ok, since=since)
     if problem and not may_be_held(problem):
         raise RuntimeError(f"{problem} just before the continuation ({describe(view, old_screen, history_ok)}).")
     ready = view is not None and (view[0] == "idle" or (history_ok and view[0] == "done"))
@@ -4036,7 +4251,8 @@ def prompt_hook(payload, root, terminal):
         if not new_private_file(state.with_suffix(".received"), destination + "\n"):
             return {"decision": "block", "reason": "This handoff has already been delivered."}
         disarm_guard(state, record)
-    set_stage(state, "delivered", chat=destination, held=held_count(state), **({"legacy": LEGACY_FROM} if legacy else {}))
+    set_stage(state, "delivered", chat=destination, turn=destination_turn, transcript=payload.get("transcript_path"),
+              held=held_count(state), **({"legacy": LEGACY_FROM} if legacy else {}))
     # The receiving turn is checked like any other; its headroom is measured from this chat's first
     # request (baseline), so a note that starts past the threshold cannot hand off again at once.
     if not transfer:
@@ -4050,6 +4266,361 @@ def prompt_hook(payload, root, terminal):
     return {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": restore_instruction(
         transfer, "a Goal was transferred with this handoff. Before anything else:"
     ) + f" After that, follow the note's restore checklist; its helper is {helper_command()}. {SHELL_NOTE}"}}
+
+
+class TurnWatch:
+    """What one turn of a chat did, from its transcript; each read() parses only the rows added since the last one.
+
+    `text` is the turn's own prompt. `own` is a later turn that may exist as long as it holds nothing yet (the start
+    prompt's, while its hook decides). Whatever this does not recognise (an unknown row, a broken line, a model
+    request without an answer) is `unclear`, never `empty`."""
+
+    def __init__(self, path, turn, text, own=None):
+        self.path, self.turn, self.own = path, turn, own
+        self.text = " ".join(text.split())
+        self.offset, self.current = 0, None
+        self.complete = self.started = self.reminded = self.partial = False
+        self.prompts = []  # how the turn's own prompt was recorded: Codex writes one item and one event
+        self.stop = None
+
+    def read(self):
+        """`started` (an answer, reasoning or a tool call), `unseen`, `open` (still running), `empty` (finished with
+        exactly its prompt and nothing else), `blocked` (finished without its prompt: another hook refused it),
+        `aborted`, `reminded` (only the Stop reminder followed), `later turn` or `unclear`."""
+        size = os.path.getsize(self.path)
+        if size < self.offset:
+            self.stop = "unclear"
+        elif size > self.offset:
+            with open(self.path, "rb") as stream:
+                stream.seek(self.offset)
+                data = stream.read()
+            whole = data[:data.rfind(b"\n") + 1]
+            self.partial = len(whole) < len(data)  # a line still being written is read next time
+            self.offset += len(whole)
+            for line in whole.splitlines():
+                try:
+                    row = json.loads(line)
+                    self.row(row["type"], row["payload"], row["payload"].get("type"))
+                except (ValueError, KeyError, TypeError, AttributeError):
+                    self.stop = self.stop or "unclear"
+        if self.started:
+            return "started"
+        if self.stop in {"later turn", "aborted"}:
+            return self.stop
+        if self.current is None:
+            return "unseen"
+        if not self.complete or self.partial:
+            return "open"
+        if self.stop or self.reminded:
+            return self.stop or "reminded"
+        return {(): "blocked", ("event", "item"): "empty"}.get(tuple(sorted(self.prompts)), "unclear")
+
+    def row(self, row_type, item, kind):
+        if row_type in {"session_meta", "turn_context", "world_state"}:
+            return
+        if row_type == "event_msg" and kind == "task_started":
+            if item.get("turn_id") == self.turn:
+                self.current = self.turn
+            elif self.current is not None:
+                self.current = item.get("turn_id")
+                if self.own is None or self.current != self.own:
+                    self.stop = "later turn"
+            return
+        if self.current is None:
+            return
+        context = row_type == "response_item" and turn_context_row(item) \
+            or row_type == "event_msg" and kind == "thread_settings_applied"
+        if self.current != self.turn:
+            if not context:
+                self.stop = "later turn"
+            return
+        if row_type == "event_msg" and kind == "task_complete" and item.get("turn_id") == self.turn:
+            self.complete = True
+            self.started = self.started or bool(item.get("last_agent_message"))
+            if item.get("error") or item.get("time_to_first_token_ms"):
+                self.stop = self.stop or "unclear"
+        elif row_type == "event_msg" and kind == "turn_aborted":
+            self.stop = "aborted"
+        elif context:
+            pass
+        elif row_type == "event_msg" and kind == "item_completed" and isinstance(item.get("item"), dict):
+            what = item["item"].get("type")
+            if what == "UserMessage":
+                self.said(item["item"].get("content"), "event")
+            elif what == "HookPrompt":
+                self.reminded = True
+            else:
+                self.did(what)
+        elif row_type == "response_item" and kind == "message" and item.get("role") == "user":
+            self.said(item.get("content"), "item")
+        else:
+            self.did("AgentMessage" if kind == "message" and item.get("role") == "assistant" else kind)
+
+    def said(self, content, how):
+        text = " ".join(message_text(content).split())
+        if text == self.text:
+            self.prompts.append(how)
+        elif text.startswith("<hook_prompt"):
+            self.reminded = True
+        else:
+            self.stop = self.stop or "unclear"
+
+    def did(self, what):
+        if what in {"AgentMessage", "Reasoning", "agent_message", "reasoning", "agent_reasoning"} \
+                or str(what).endswith(("_call", "_call_output", "ToolCall", "CommandExecution", "FileChange")):
+            self.started = True
+        else:
+            self.stop = self.stop or "unclear"
+
+
+START_NOTE = "(automatic; the plugin's prompt hook explains it or blocks it)"
+START = re.compile(r"Codex Context Handoff start check: ([\w-]+) ([\w-]+) ([0-9a-f]{24}) " + re.escape(START_NOTE))
+
+
+def start_prompt(record):
+    """The one prompt that restarts a received handoff; what to do comes from the prompt hook's context."""
+    return f"Codex Context Handoff start check: {record['session']} {record['turn']} {record['nonce']} {START_NOTE}"
+
+
+def start_refusal(state, record, chat, transcript):
+    """Why the received handoff may not be started again in `chat`, or None. Read by the switch process before the
+    start prompt and by the prompt hook when it arrives; the receiving turn itself is TurnWatch's to judge."""
+    root, folder = state.parent.parent, state.parent.parent / chat
+    received = state.with_suffix(".received")
+    if not received.is_file() or received.read_text(encoding="utf-8").strip() != chat:
+        return "another chat received the handoff"
+    if stopped(state) or state.with_suffix(".closed").exists() or (folder / ".off").exists():
+        return "the handoff was turned off"
+    if state.with_suffix(".restored").exists():
+        return "the restore is already confirmed"
+    if any((folder / name).exists() for name in (
+            ".restore-reminded", ".restore-unconfirmed", ".goal-reminded", ".goal-restored", ".goal-mismatch")):
+        return "a prompt or the Stop reminder already followed"
+    if guard_path(state, record).exists() or pending(folder):
+        return "another handoff is pending"
+    if consent_revoked(state):
+        return consent_revoked(state)
+    if state.with_suffix(".goal.json").is_file() and pending_restore(folder)[1] is None:
+        return "the transferred Goal's record is missing"
+    status, _ = goal_state(transcript, chat)
+    if status != "none":
+        return "this chat already has a Goal" if status == "row" else "the Goal state could not be read"
+    return None
+
+
+def source_refusal(state, record):
+    """start_refusal's part about the original chat, checked right before the send and by the prompt hook: its Goal is
+    the one the handoff left, and nothing but held worker messages happened there."""
+    changed = goal_changed(record)  # says nothing about a Goal this handoff moves: that one is compared here
+    if changed:
+        return changed
+    moved = state.with_suffix(".goal.json")
+    if goal_moves(record) or moved.is_file():
+        transfer = read_json(moved)
+        status, row = goal_state(record["transcript"], record["session"])
+        if not transfer or status != "row" or row["status"] != "paused" or row["updated_at_ms"] != transfer.get("paused_at_ms") \
+                or any(row[key] != transfer.get(key) for key in ("goal_id", "objective_sha256", "created_at_ms", "token_budget")):
+            return "the original chat's Goal is not the one this handoff paused"
+    return "the original chat moved on" if old_chat_turns(record, state)[0] not in {"same", "held"} else None
+
+
+def start_expired(state):
+    """Whether the start prompt was never announced by the switch process, or longer than RESTART_WAIT ago."""
+    sent = read_json(state.with_suffix(".start-sent")) or {}
+    until = sent.get("until")
+    return not isinstance(until, (int, float)) or not 0 <= until - time.time() <= RESTART_WAIT
+
+
+def start_hook(payload, root, terminal, opted_in=True):
+    """The plugin's own start prompt: accepted once, only in the chat, terminal and worktree that received the
+    handoff and while its receiving turn is still the last one and empty; blocked otherwise. It is not a person's
+    prompt, so the Goal and restore checks stay pending."""
+    text = " ".join((payload.get("prompt") or "").split())
+    exact = START.fullmatch(text)
+    match = exact or START.search(text)
+    if not match:
+        return None
+    if not exact:
+        # Quoted in a person's own prompt (a log, a question) it is just text; only while the plugin's own send is
+        # on its way is it that send mixed with a draft.
+        try:
+            state = store_for(root, match.group(1), match.group(2))
+            if read_json(state).get("terminal") != terminal or start_expired(state) \
+                    or state.with_suffix(".start-received").exists():
+                return None
+        except (OSError, ValueError, AttributeError):
+            return None
+        return {"decision": "block", "reason": (
+            "Codex Context Handoff: the plugin's start prompt arrived mixed with other text, so it was not run. "
+            "Submit your own text again without it.")}
+    chat, turn, transcript = payload.get("session_id") or "", payload.get("turn_id") or "", payload.get("transcript_path")
+    if not opted_in:
+        return {"decision": "block", "reason": "Codex Context Handoff: this start prompt was not run: the plugin is off here."}
+    try:
+        state = store_for(root, match.group(1), match.group(2))
+        record = json.loads(state.read_text(encoding="utf-8"))
+        with open_lock(state.with_suffix(".note-lock")):
+            delivered = read_ledger(state)["stages"].get("delivered") or {}
+            if text != " ".join(start_prompt(record).split()) or terminal != record["terminal"] \
+                    or not ID.fullmatch(chat) or not ID.fullmatch(turn) or not same_cwd(payload.get("cwd"), record["cwd"]) \
+                    or delivered.get("chat") != chat or not transcript or delivered.get("transcript") != transcript:
+                why = "it does not belong to this chat"
+            elif start_expired(state):
+                why = "the plugin did not send it just now"
+            elif not terminal_info(terminal, record["cwd"], record["pid"]):
+                why = "the terminal no longer runs the original Codex"
+            else:
+                why = start_refusal(state, record, chat, transcript) or source_refusal(state, record)
+                verdict = TurnWatch(transcript, delivered.get("turn"), continuation(record, state), own=turn).read()
+                if not why and verdict != "empty":
+                    why = f"the receiving turn is not empty any more ({verdict})"
+                if not why and not new_private_file(state.with_suffix(".start-received"), turn + "\n"):
+                    why = "it was already used"
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+        why = f"its records could not be read ({type(error).__name__})"
+    if why:
+        return {"decision": "block", "reason": f"Codex Context Handoff: this start prompt was not run: {why}."}
+    transfer = pending_restore(root / chat)[1]
+    lead = restore_instruction(transfer, "a Goal was transferred with the handoff this chat received. Before anything "
+                               "else:") + " Then: " if transfer else "Codex Context Handoff: "
+    return {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": (
+        f"{lead}this chat received a handoff and no work has started. Read the whole note {state.with_suffix('.md')} and "
+        "follow its restore checklist: " + "; ".join(restoration_missing(state)) + ". Check the working tree and live "
+        f"Herdr workers before resuming the remaining work, within the user's scope and decisions. {SHELL_NOTE}"
+    )}}
+
+
+def note_start(state, outcome, chat, **info):
+    """Record what the start check saw: `work-started` once there is evidence of work (not of a finished restore,
+    which is `.restored`), else why it could not be confirmed."""
+    log(f"start check: {outcome}")
+    set_stage(state, "work-started" if outcome == "started" else "start-unconfirmed", chat=chat,
+              **({} if outcome == "started" else {"why": outcome}), **info)
+
+
+def start_notice(state, chat, why):
+    """Kept for the receiving chat's own next hook, so another chat in that terminal never sees it."""
+    replace_private(state.parent.parent / chat / ".start-notice", (
+        f"Context handoff: this chat received the handoff, but no work started ({why}). Nothing more is sent "
+        f"automatically. If the work should continue, ask it to read {state.with_suffix('.md')} and follow its "
+        "restore checklist."
+    ))
+
+
+def pop_start_notice(root, chat):
+    if not ID.fullmatch(chat or ""):
+        return None
+    path = root / chat / ".start-notice"
+    try:
+        text = path.read_text(encoding="utf-8")
+        path.unlink()
+        return text
+    except OSError:
+        return None
+
+
+def start_view(view, record):
+    """What the receiving chat shows at rest, if it can take the start prompt: idle or done, the exact placeholder,
+    and the received continuation on the screen (after a manual /clear or /new it is not). Else None."""
+    if view is None or view[0] not in {"idle", "done"} or view[3] is None or record["nonce"] not in "".join(view[3].split()):
+        return None
+    identity = screen_identity(view[3])
+    return (view[:3], identity) if identity and identity[-1] == PLACEHOLDER else None
+
+
+def check_start(record, state):
+    """After the receipt, with the guard and lock released: did the receiving chat start to work? Watches for at most
+    START_WAIT and leaves a chat that is still working alone. Only a receiving turn that finished with exactly the
+    continuation and nothing else, at an empty prompt that stays so for SETTLE, gets one start prompt."""
+    deadline = time.monotonic() + INPUT_SETTLE
+    while not (delivered := read_ledger(state)["stages"].get("delivered") or {}) and time.monotonic() < deadline:
+        time.sleep(POLL)  # the hook writes the stage right after the receipt
+    chat, turn, transcript = (delivered.get(key) for key in ("chat", "turn", "transcript"))
+    if not chat or not turn or not transcript or not os.path.isfile(transcript) or is_legacy(state):
+        log("start check: skipped (no record of the receiving turn)")
+        return
+    sent = (read_ledger(state)["sends"] or [{}])[-1].get("turn")
+    watch = TurnWatch(transcript, turn, continuation(record, state))
+    deadline = time.monotonic() + START_WAIT
+    first = settled = None  # the chat at rest after its empty turn, and since when it has been so
+    typed = False
+    text = " ".join(continuation(record, state).split())
+    while True:
+        verdict = watch.read()
+        if verdict not in {"open", "unseen", "empty"}:
+            note_start(state, verdict, chat, turn=turn)
+            if verdict in {"blocked", "unclear"}:
+                start_notice(state, chat, "another hook refused its first prompt" if verdict == "blocked"
+                             else "its first turn ended with something the plugin does not know")
+            return
+        view = look(record)
+        if view is None:
+            return note_start(state, "the terminal no longer runs the original Codex", chat)
+        draft = composer_text(view[3]) if view[3] is not None else None
+        # While the turn starts, the composer may still show the continuation itself; anything else is a person's.
+        # In an ended turn a screen without a prompt in its footer may hold a long draft. Erasing it changes nothing.
+        if draft and (verdict == "empty" or not text.startswith(" ".join(draft.split()))):
+            typed = True
+        elif verdict == "empty" and draft is None and view[0] in {"idle", "done"} and (view[3] or "").strip():
+            typed = True
+        if verdict == "empty":
+            seen, now = start_view(view, record), time.monotonic()
+            why = "text appeared in the prompt" if typed else start_refusal(state, record, chat, transcript)
+            if not why and type(sent) is int and view[1] not in {sent, sent + 1}:
+                why = "Herdr counted another turn"
+            if not why and first and view[3] is not None and seen != first:
+                why = "the chat changed at its empty prompt"
+            if why:
+                return note_start(state, f"empty; not restarted: {why}", chat, turn=turn)
+            first = first or seen
+            settled = (settled or now) if seen else None
+            if seen and now - settled >= SETTLE:
+                return restart(record, state, chat, transcript, watch, first)
+        if time.monotonic() >= deadline:
+            return note_start(state, f"not seen within {START_WAIT:g}s ({verdict}); left alone", chat, turn=turn)
+        time.sleep(POLL if verdict == "empty" else 1.0)
+
+
+def restart(record, state, chat, transcript, watch, seen):
+    """Send the start prompt, once per handoff whatever Herdr answers, then watch its turn for RESTART_WAIT."""
+    if state.with_suffix(".start-sent").exists():
+        return note_start(state, "a start prompt was already sent", chat)
+    if take_attempt(state, "start", "received, but the receiving turn ended empty", "delivered") is None:
+        note_start(state, f"empty; not restarted: all {BUDGET} attempts are used", chat)
+        return start_notice(state, chat, f"all {BUDGET} attempts are used")
+    # The last look, the marker that lets the prompt hook accept it and the one send, all under the terminal lock, so no
+    # other handoff's switch starts in between. From `idle` Herdr refuses atomically; from `done` it cannot, so this
+    # check and the prompt hook's own decide.
+    with open(state.parent.parent / f"{record['terminal']}.lock", "a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return note_start(state, "empty; not restarted: another handoff is switching this terminal", chat)
+        why = start_refusal(state, record, chat, transcript) or source_refusal(state, record)
+        if not why and (watch.read() != "empty" or start_view(look(record), record) != seen):
+            why = "the chat changed at the last check"
+        if why:
+            return note_start(state, f"empty; not restarted: {why}", chat)
+        if not new_private_file(state.with_suffix(".start-sent"), json.dumps({"until": time.time() + RESTART_WAIT})):
+            return note_start(state, "a start prompt was already sent", chat)
+        try:
+            sent = hc("send", "--json", *(["--if", "idle"] if seen[0][0] == "idle" else []), record["terminal"],
+                      start_prompt(record))
+            log(f"start prompt sent: {json.dumps(sent)}")
+        except (subprocess.SubprocessError, ValueError, OSError) as error:
+            log(f"start prompt: no answer from Herdr ({type(error).__name__}); it is not sent again")
+    accepted, watch, verdict = state.with_suffix(".start-received"), None, "not received"
+    deadline = time.monotonic() + RESTART_WAIT
+    while time.monotonic() < deadline:
+        if watch is None and accepted.is_file() and (turn := accepted.read_text(encoding="utf-8").strip()):
+            watch = TurnWatch(transcript, turn, start_prompt(record))
+        verdict = watch.read() if watch else verdict
+        if verdict not in {"open", "unseen", "not received"}:
+            break
+        time.sleep(POLL)
+    note_start(state, "started" if verdict == "started" else f"start prompt: {verdict}", chat, restarted=True)
+    if verdict in {"empty", "blocked", "unclear"}:
+        start_notice(state, chat, "also not after one start prompt")
 
 
 def received_handoff(folder, root):
@@ -4525,7 +5096,7 @@ def main():
     event = payload.get("hook_event_name")
     opted_in = os.environ.get("CODEX_CONTEXT_HANDOFF") == "1" and TERMINAL.fullmatch(terminal)
     if event == "UserPromptSubmit":
-        own = notice_hook(payload, root, terminal)
+        own = notice_hook(payload, root, terminal) or start_hook(payload, root, terminal, bool(opted_in))
         if own is not None:
             print(json.dumps(own), flush=True)
             return
@@ -4542,7 +5113,8 @@ def main():
         unconfirmed = end_restoration_wait(payload, root, terminal, judges)
         if unconfirmed:
             notice = f"{notice} {unconfirmed}" if notice else unconfirmed
-        pending_notice = pop_notice(root, terminal) if opted_in else None
+        pending_notice = " ".join(filter(None, (
+            pop_notice(root, terminal), pop_start_notice(root, payload.get("session_id"))))) if opted_in else None
         if pending_notice:
             notice = f"{pending_notice} {notice}" if notice else pending_notice
         # Controls work even without the opt-in so `handoff status` can explain why.
@@ -4576,7 +5148,8 @@ def main():
         result = tool_hook(payload, root, terminal)
     else:
         return
-    print(json.dumps(with_notice(result, pop_notice(root, terminal))))
+    print(json.dumps(with_notice(result, " ".join(filter(None, (
+        pop_notice(root, terminal), pop_start_notice(root, payload.get("session_id"))))))))
 
 
 if __name__ == "__main__":

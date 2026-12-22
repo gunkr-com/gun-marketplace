@@ -1470,6 +1470,453 @@ class FreshRolloutTests(PostClearStartupTests):
 
 
 @own_tests_only
+class FreshComposerTextTests(PostClearStartupTests):
+    """0.6.5 incident: blank, the fresh prompt, then text in the composer at the same idle Herdr turn."""
+
+    SECRET_DRAFT = "zebra-private-draft"
+
+    def fresh_then(self, *steps):
+        def keys():
+            self.cleared_at = self.clock.now
+            self.term.set(screen=BLANK, status="idle")
+            self.clock.at(0.6, lambda: self.term.set(screen=FRESH))
+            for seconds, action in steps:
+                self.clock.at(seconds, action)
+            return {"turn": 5, "status": "idle"}
+        self.on_keys = keys
+
+    def text(self, value=SECRET_DRAFT):
+        return lambda: self.term.set(screen=FRESH.replace(handoff.PLACEHOLDER, f"› {value}"))
+
+    def empty(self, **fields):
+        return lambda: self.term.set(**{"screen": FRESH, **fields})
+
+    def run_logged(self):
+        try:
+            self.run_switch()
+        finally:
+            self.log = "\n".join(self.logs)
+
+    def continuations(self):
+        return [s for s in self.sends if s.startswith("Codex Context Handoff:")]
+
+    def assert_final(self, pattern="Text appeared in the composer"):
+        with self.assertRaisesRegex(RuntimeError, pattern):
+            self.run_logged()
+        self.assertEqual(self.continuations(), [])
+        self.assertEqual(len(self.keys), 1)
+        self.assertEqual(len(self.ledger()["attempts"]), 1)
+        self.assertFalse(self.state.with_suffix(".received").exists())
+        self.assertNotIn(self.SECRET_DRAFT, self.log)
+
+    PULLED = FRESH.replace("\n\n  gpt", "\n  gpt")  # the status lines moved up against the prompt
+    DOUBLED = FRESH.replace("\n\n  gpt · ~/work\n", "\n  gpt · ~/work\n  ? for shortcuts\n\n  gpt · ~/work\n")
+
+    COVERED = FRESH.replace("\n\n  gpt", "\n  ? for shortcuts\n  gpt")  # a copy of the last one over the blank line
+
+    def frame(self, screen, **fields):
+        return lambda: self.term.set(screen=screen, **fields)
+
+    def again(self):
+        shutil.rmtree(self.root / "session")
+        self.setUp()
+
+    def assert_delivered_after(self, seconds):
+        sent = []
+        def send(text):
+            sent.append(self.clock.now - self.cleared_at)
+            self.delivered = self.deliver(text)
+            return {"started": True, "status": "idle", "turn": self.term.turn}
+        self.on_send = send
+        self.run_logged()
+        self.assertEqual(self.state.with_suffix(".received").read_text(), "fresh\n")
+        self.assertEqual((len(self.keys), len(self.continuations()), len(self.ledger()["attempts"])), (1, 1, 1))
+        self.assertGreaterEqual(sent[0], seconds + handoff.SETTLE)
+
+    def test_a_status_line_redrawn_beneath_the_empty_prompt_settles_again_from_the_start(self):
+        for name, frame in (("pulled up", self.PULLED), ("doubled", self.DOUBLED), ("covered", self.COVERED)):
+            with self.subTest(name):
+                self.assertNotEqual(handoff.prompt_state(frame, OLD), "fresh")  # what 0.6.5 stopped at
+                self.fresh_then((1.4, self.frame(frame)), (2.4, self.empty()))
+                self.assert_delivered_after(2.4)
+                self.assertIn("must settle again from the start", self.log)
+                self.assertNotIn("gpt", self.log)
+            self.again()
+
+    def test_a_redraw_as_the_startup_ends_settles_too(self):
+        # The other incident: working at the fresh prompt, then idle one Herdr turn later with text beneath it.
+        self.fresh_then((0.7, lambda: self.term.set(status="working")),
+                        (1.4, self.frame(self.PULLED, status="idle", turn=6)), (1.8, self.empty()))
+        self.assert_delivered_after(1.8)
+
+    def test_the_first_redrawn_frame_must_be_at_the_fresh_view_s_own_turn_and_status(self):
+        def later():  # idle again, at the same Herdr turn, but at another status time
+            self.term.set(screen=self.PULLED)
+            self.term.since += 1
+        cases = {
+            "another turn": (self.frame(self.PULLED, turn=6),),
+            "another status time": (later,),
+            "still working": (self.frame(self.PULLED, status="working"),),
+        }
+        for name, (action,) in cases.items():
+            with self.subTest(name):
+                self.fresh_then((1.4, action), (1.65, self.empty()))
+                self.assert_final()
+                self.assertLess(self.failed_at, 1.65)
+            self.again()
+        working = ("working", 5, 0, FRESH)
+        self.assertEqual(handoff.passing_frame(("idle", 6, 9, self.PULLED), working, 5), set())
+        self.assertEqual(handoff.passing_frame(("working", 5, 0, None), working, 5), set())
+        for view, before in ((("idle", 7, 9, self.PULLED), working), (("idle", 5, 9, self.PULLED), working),
+                             (("idle", 7, 9, self.PULLED), ("working", 6, 0, FRESH)),
+                             (("done", 6, 9, self.PULLED), working), (None, working),
+                             (("working", 5, 0, self.PULLED), working), (("idle", 6, 9, self.PULLED), None)):
+            self.assertIsNone(handoff.passing_frame(view, before, 5))
+
+    def test_a_renewed_status_line_passes_only_when_the_next_screen_shows_it(self):
+        renewed = FRESH.replace("gpt · ~/work", "gpt · ~/work · main")
+        frame = renewed.replace("\n\n  gpt", "\n  gpt")
+        self.fresh_then((1.4, self.frame(frame)), (1.8, self.frame(renewed)))
+        self.assert_delivered_after(1.8)
+        self.again()
+        in_header = FRESH.replace("  >_ OpenAI", "  tip\n  >_ OpenAI")
+        for name, base, back in (("not shown again", FRESH, FRESH), ("only above the prompt", in_header, in_header)):
+            with self.subTest(name):
+                self.fresh_then((0.6, self.frame(base)), (1.4, self.frame(base.replace("\n\n  gpt", "\n  tip\n  gpt"))),
+                                (1.8, self.frame(back)))
+                self.assert_final()
+            self.again()
+
+    def test_after_the_fresh_prompt_only_an_unreadable_moment_passes(self):
+        header = FRESH.split(handoff.PLACEHOLDER)[0]
+        for name, screen in (("blank", BLANK), ("unreadable", None), ("no prompt yet", header)):
+            with self.subTest(name):
+                self.fresh_then((1.4, self.frame(screen)), (1.8, self.empty()))
+                if screen is None:
+                    self.assert_delivered_after(1.8)
+                else:  # a manual /clear or /new looks like this too
+                    self.assert_final("No fresh, empty prompt")
+            self.again()
+            with self.subTest(name + ", stays"):
+                self.fresh_then((1.4, self.frame(screen)))
+                self.assert_final("No fresh, empty prompt")
+                self.assertLess(self.failed_at, 1.4 + handoff.REDRAW_WAIT + 0.7)
+            self.again()
+            with self.subTest(name + ", then a draft"):
+                self.fresh_then((1.4, self.frame(screen)), (1.8, self.text()))
+                self.assert_final("Text appeared in the composer" if screen is None else "No fresh, empty prompt")
+            self.again()
+
+    def test_a_first_frame_without_the_prompt_waits_for_it(self):
+        header = FRESH.split(handoff.PLACEHOLDER)[0]
+        def keys():
+            self.cleared_at = self.clock.now
+            self.term.set(screen=header, status="idle")  # the third incident: idle at once, no prompt yet
+            self.clock.at(0.2, self.empty())
+            return {"turn": 5, "status": "idle"}
+        self.on_keys = keys
+        self.assert_delivered_after(0.2)
+        # The usual MCP startup after it: seen working, then idle one Herdr turn later.
+        self.again()
+        self.first_frames(header, (0.3, dict(screen=NO_FOOTER, status="working")), (2.0, dict(screen=FRESH, status="idle", turn=6)))
+        self.assert_delivered_after(2.0)
+        cases = {
+            "a turn no startup explains": ((0.4, dict(screen=FRESH, turn=6)),),
+            "another status time": ((0.4, dict(screen=FRESH, since=9)),),
+            "no status": ((0.4, dict(status=None)),),
+            "blocked": ((0.4, dict(status="blocked")),),
+        }
+        for name, later in cases.items():
+            self.again()
+            with self.subTest(name):
+                self.first_frames(header, *later)
+                self.assert_final("changed before its first prompt|reported|No fresh, empty prompt")
+        for name, rest in (("bare prompt", "›\n  my\n  own\n  long\n  draft"), ("choices", "  1. Yes\n  2. No"),
+                           ("indented choice", "  › Yes\n    No"), ("cancel hint", "  Press Enter to go on, Esc to cancel")):
+            self.again()
+            with self.subTest(name):
+                self.first_frames(header + rest, (0.2, dict(screen=FRESH)))
+                self.assert_final("No fresh, empty prompt|Text appeared")
+
+    def first_frames(self, first, *later):
+        def keys():
+            self.cleared_at = self.clock.now
+            self.term.set(screen=first, status="idle")
+            for seconds, fields in later:
+                self.clock.at(seconds, lambda fields=fields: self.term.set(**fields))
+            return {"turn": 5, "status": "idle"}
+        self.on_keys = keys
+
+    def test_an_unreadable_moment_while_codex_starts_up_passes(self):
+        self.fresh_then((0.7, lambda: self.term.set(status="working")), (3.0, self.frame(None)), (3.4, self.empty()),
+                        (5.0, lambda: self.term.set(status="idle", turn=6)))
+        self.assert_delivered_after(5.0)
+
+    def test_a_redraw_that_stays_is_final_and_nothing_is_sent(self):
+        for frame in (self.PULLED, self.DOUBLED, self.COVERED):
+            self.fresh_then((1.4, self.frame(frame)))
+            self.assert_final("Text appeared in the composer|No fresh, empty prompt")
+            self.assertGreaterEqual(self.failed_at, 1.4 + handoff.REDRAW_WAIT)
+            self.assertLess(self.failed_at, 1.4 + handoff.REDRAW_WAIT + 0.7)
+            self.assertFalse(any(s.startswith("Codex Context Handoff notice") for s in self.sends))
+            self.again()
+
+    def test_a_draft_is_final_at_once_even_when_erased_or_typed_during_a_redraw(self):
+        placeholder = handoff.PLACEHOLDER
+        drafts = {
+            "one line": FRESH.replace(placeholder, f"› {self.SECRET_DRAFT}"),
+            "two lines": FRESH.replace(placeholder + "\n", f"› {self.SECRET_DRAFT}\n  more"),
+            "over pulled status": self.PULLED.replace(placeholder, f"› {self.SECRET_DRAFT}"),
+            "after the placeholder": self.PULLED.replace(placeholder, f"{placeholder} {self.SECRET_DRAFT}"),
+            "beneath the placeholder": FRESH.replace(placeholder + "\n", f"{placeholder}\n  {self.SECRET_DRAFT}"),
+            "mixed with status": self.PULLED.replace("  gpt", f"  {self.SECRET_DRAFT}\n  gpt"),
+        }
+        for name, screen in drafts.items():
+            with self.subTest(name):
+                self.fresh_then((1.4, self.frame(screen)), (1.65, self.empty()))
+                self.assert_final()
+                # Beneath the intact placeholder a line may be a renewed status line: the next screen decides.
+                late = 0.3 if name in {"beneath the placeholder", "mixed with status"} else 0
+                self.assertLess(self.failed_at, 1.65 + late)
+                self.assertIn("no text trace" if late else "text trace ended", self.log)
+                for path in self.root.rglob("*"):
+                    if path.is_file():
+                        self.assertNotIn(self.SECRET_DRAFT, path.read_text(errors="replace"), path)
+            self.again()
+            with self.subTest(name + ", during a redraw"):
+                self.fresh_then((1.4, self.frame(self.PULLED)), (1.9, self.frame(screen)), (2.15, self.empty()))
+                self.assert_final()
+                self.assertLess(self.failed_at, 2.2 + late)
+            self.again()
+
+    def test_only_the_unchanged_idle_prompt_ends_a_redraw(self):
+        cases = {
+            "other screen": (self.empty(screen=FRESH.replace("OpenAI Codex", "Other header")), "The fresh chat changed instead"),
+            "bare prompt": (self.empty(screen=FRESH.replace(handoff.PLACEHOLDER, "›")), "No fresh, empty prompt"),
+            "dialog": (self.empty(screen=FRESH.replace("  gpt", "  Allow command?\n› 1. Yes")), "Text appeared|No fresh"),
+            "working": (self.empty(status="working"), "The fresh chat changed instead"),
+            "blocked": (self.empty(status="blocked"), "reported blocked"),
+            "turn": (self.empty(turn=6), "The fresh chat changed instead"),
+            "turn, still redrawing": (lambda: self.term.set(turn=6), "Text appeared in the composer"),
+            "process": (self.empty(pid=None), "no longer runs the original Codex"),
+            "person": (lambda: self.deliver("wait", session="fresh"), "cancelled"),
+            "guard": (lambda: handoff.guard_path(self.state, self.record).unlink(), "guard for this terminal is missing"),
+            "goal": (lambda: setattr(self, "goal_moved", "the Goal changed"), "the Goal changed"),
+        }
+        for name, (action, pattern) in cases.items():
+            with self.subTest(name):
+                self.goal_moved = None
+                self.fresh_then((1.4, self.frame(self.PULLED)), (1.9, action))
+                with patch.object(handoff, "goal_changed", side_effect=lambda record: self.goal_moved):
+                    self.assert_final(pattern)
+                self.assertLess(self.failed_at, 2.3 + handoff.INPUT_SETTLE)
+            self.again()
+
+    def test_a_redraw_right_before_the_continuation_settles_again_once(self):
+        original = handoff.ready_view
+        for times, delivered in ((1, True), (2, False)):
+            seen = []
+            def ready(record):
+                if len(seen) < times:
+                    seen.append(self.clock.now - self.cleared_at)
+                    self.term.set(screen=self.PULLED)
+                    self.clock.at(0.3, self.empty())
+                return original(record)
+            self.fresh_then()
+            with self.subTest(times=times), patch.object(handoff, "ready_view", side_effect=ready):
+                if delivered:
+                    self.assert_delivered_after(2.6 + 0.3)
+                else:
+                    self.assert_final("just before the continuation")
+            self.again()
+
+    def test_after_a_redraw_right_before_the_continuation_only_the_settled_prompt_may_follow(self):
+        original = handoff.ready_view
+        def later():
+            self.term.set(screen=FRESH)
+            self.term.since += 1
+        changed = "The fresh chat changed instead"
+        cases = {
+            "other history": (self.empty(screen=FRESH.replace("OpenAI Codex", "Other header")), changed),
+            "another turn": (self.empty(turn=6), changed),
+            "another status time": (later, changed),
+            "working": (self.empty(status="working"), changed),
+            "a draft": (self.text(), "Text appeared in the composer"),
+            "a person": (lambda: self.deliver("wait", session="fresh"), "cancelled"),
+            "still redrawing": (lambda: None, "Text appeared in the composer"),
+        }
+        for name, (action, pattern) in cases.items():
+            seen = []
+            def ready(record):
+                view = original(record)
+                if not seen:  # the recheck sees the redraw; the very next look sees what followed
+                    seen.append(1)
+                    self.term.set(screen=self.PULLED)
+                    view = original(record)
+                    action()
+                return view
+            self.fresh_then()
+            with self.subTest(name), patch.object(handoff, "ready_view", side_effect=ready):
+                self.assert_final(pattern)
+                self.assertEqual(seen, [1])
+            self.again()
+
+    def assert_held_then_delivered(self):
+        armed = []
+        for seconds in (1.5, 1.7, 2.0):
+            self.clock.at(seconds, lambda: armed.append(handoff.guard_armed(self.state, self.record)))
+        self.run_logged()
+        self.assertEqual(self.state.with_suffix(".received").read_text(), "fresh\n")
+        self.assertEqual([e["session"] for e in handoff.held_entries(self.state)], ["fresh"])
+        self.assertEqual((len(self.keys), len(self.continuations())), (1, 1))
+        self.assertEqual([a.get("phase") for a in self.ledger()["attempts"]], [None, "post-clear"])
+        self.assertTrue(all(armed))
+
+    def held(self):
+        self.assertIn("held", self.hold("f1", session="fresh"))
+        self.term.set(screen=HELD_FRESH, status="done", turn=6)
+
+    def test_a_worker_message_pasted_during_a_redraw_is_still_held(self):
+        pasted = FRESH.replace(handoff.PLACEHOLDER, "› " + REPORT_TEXT[:40])
+        self.fresh_then((1.4, self.frame(self.PULLED)), (1.6, self.frame(pasted)), (1.8, self.held))
+        self.assert_held_then_delivered()
+
+    def test_a_turn_waiting_for_its_hook_during_a_redraw_is_still_held(self):
+        turns, original = [], handoff.fresh_chat_turns
+        def starts():
+            turns.append("pending")
+            self.term.set(screen=NO_FOOTER, status="working")
+        def held():
+            turns.clear()
+            self.held()
+        self.fresh_then((1.4, self.frame(self.PULLED)), (1.6, starts), (2.5, held))
+        with patch.object(handoff, "fresh_chat_turns", side_effect=lambda *a: turns[0] if turns else original(*a)):
+            self.assert_held_then_delivered()
+
+    def test_a_person_s_prompt_waiting_for_its_hook_during_a_redraw_still_cancels(self):
+        turns, original = [], handoff.fresh_chat_turns
+        def starts():
+            turns.append("pending")
+            self.term.set(screen=NO_FOOTER, status="working")
+        self.fresh_then((1.4, self.frame(self.PULLED)), (1.6, starts),
+                        (2.5, lambda: self.deliver("my own request", session="fresh")))
+        with patch.object(handoff, "fresh_chat_turns", side_effect=lambda *a: turns[0] if turns else original(*a)):
+            self.assert_final("cancelled")
+
+    def test_repeated_redraws_are_final_within_one_attempt(self):
+        steps = []
+        for n in range(40):
+            steps += [(1.4 + 1.6 * n, self.frame(self.PULLED)), (1.7 + 1.6 * n, self.empty())]
+        self.fresh_then(*steps)
+        self.assert_final()
+        self.assertLess(self.failed_at, 1.4 + 1.6 * handoff.MAX_REDRAWS + 0.3)
+
+    def test_a_redraw_never_extends_the_wait_or_earns_a_retry(self):
+        (self.root / "session" / ".prompt-hook").unlink()  # the 12 s limit
+        def busy():
+            self.term.set(status="working")
+        self.fresh_then((0.7, busy), (9.0, self.frame(self.PULLED, status="idle", turn=6)), (10.8, self.empty()))
+        self.assert_final("did not settle at an idle prompt within 12s")
+        self.assertLess(self.failed_at, 12.5)
+        self.again()
+        (self.root / "session" / ".prompt-hook").unlink()
+        self.fresh_then((0.7, busy), (11.0, self.frame(self.PULLED, status="idle", turn=6)))
+        self.assert_final()
+        self.assertLess(self.failed_at, 12.5)
+
+    def test_the_second_wait_before_the_continuation_keeps_the_first_deadline(self):
+        (self.root / "session" / ".prompt-hook").unlink()
+        original, seen = handoff.ready_view, []
+        def ready(record):
+            if not seen:
+                seen.append(self.clock.now - self.cleared_at)
+                self.term.set(screen=self.PULLED)
+                self.clock.at(0.3, self.empty())
+            return original(record)
+        self.fresh_then((0.7, lambda: self.term.set(status="working")), (9.0, lambda: self.term.set(status="idle", turn=6)))
+        with patch.object(handoff, "ready_view", side_effect=ready):
+            self.assert_final("did not settle at an idle prompt within 12s")
+        self.assertGreater(seen[0], 11.0)
+        self.assertLess(self.failed_at, 12.5)
+
+    def test_no_trace_follows_a_notice_that_was_sent(self):
+        self.fresh_then((1.4, self.text()))
+        with patch.object(handoff, "announce_failure", return_value=True):
+            self.assert_final()
+        self.assertIn("already empty when the failure notice was sent", self.log)
+        self.assertNotIn("text trace +", self.log)
+        self.again()
+        self.fresh_then((1.4, self.frame(self.DOUBLED)))
+        self.assert_final("no prompt in the footer")
+        self.assertIn("the placeholder is on screen, but not as the footer's prompt", self.log)
+        self.assertIn("text trace +", self.log)
+
+    def test_passing_lines_needs_the_previous_frame(self):
+        history = "› <hc from: old prompt\n  tip\n\n" + FRESH
+        for screen, before in ((self.PULLED, FRESH), (self.DOUBLED, FRESH), (self.COVERED, FRESH), (None, FRESH)):
+            self.assertEqual(handoff.passing_lines(screen, before), set())
+        below = lambda line, base=FRESH: base.replace("\n\n  gpt", f"\n{line}\n  gpt")
+        self.assertEqual(handoff.passing_lines(below("  tip", history), history), {"  tip"})  # known only as history
+        for name, screen, before in (
+            ("no previous frame", self.PULLED, None), ("an old chat", self.PULLED, OLD),
+            ("a history prompt beneath", below("› <hc from: old prompt", history), history),
+            ("a history prompt instead of the placeholder", history.replace(handoff.PLACEHOLDER, "› <hc from: old prompt"), history),
+            ("a bare prompt", FRESH.replace(handoff.PLACEHOLDER, "›"), FRESH),
+            ("a dialog beneath", below("  › 1. Yes"), FRESH),
+            ("dialog in the previous frame", below("  › 1. Yes"), FRESH.replace("  gpt · ~/work", "  › 1. Yes")),
+            ("cancel hint in the previous frame", below("  esc to cancel"), FRESH.replace("  gpt · ~/work", "  esc to cancel")),
+            ("previous frame already redrawn", self.PULLED, self.PULLED),
+            ("previous frame held a draft", self.PULLED, FRESH.replace(handoff.PLACEHOLDER, "› x")),
+            ("a blank screen", BLANK, FRESH), ("a header alone", FRESH.split(handoff.PLACEHOLDER)[0], FRESH),
+            ("a choice beneath", below("  1. Yes"), FRESH), ("a cancel hint beneath", below("  Esc to cancel"), FRESH),
+            ("another header alone", "  Other header", FRESH),
+        ):
+            with self.subTest(name):
+                self.assertIsNone(handoff.passing_lines(screen, before))
+
+    def test_text_right_before_the_continuation_is_final(self):
+        settle, original = [], handoff.ready_view
+        def ready(record):
+            if not settle:
+                settle.append(1)
+                self.text()()
+                self.clock.at(0.1, self.empty())
+            return original(record)
+        self.fresh_then()
+        with patch.object(handoff, "ready_view", side_effect=ready):
+            self.assert_final("just before the continuation")
+
+    def test_the_next_prompt_shows_where_the_note_is(self):
+        self.fresh_then((1.4, self.text()))
+        self.assert_final()
+        with self.eligible():
+            result = handoff.with_notice(self.deliver("continue please", session="fresh"),
+                                         handoff.pop_notice(self.root, "t1"))
+        self.assertNotIn("decision", result)  # the person's prompt goes through
+        self.assertIn(str(self.state.with_suffix(".md")), result["systemMessage"])
+        self.assertNotIn("hookSpecificOutput", result)  # shown to the person, not given to the model
+
+    def test_text_shapes_never_carry_the_text(self):
+        empty = FRESH
+        put = lambda value, below=0: empty.replace(handoff.PLACEHOLDER + "\n" * below, value)
+        cases = {
+            put("› secret"): "other text, one line",
+            put("› secret\n  more", 1): "other text, several lines",
+            put("›\n  secret", 1): "a bare prompt with a line directly beneath it",
+            put(handoff.PLACEHOLDER + "\n  secret", 1): "the placeholder with a line directly beneath it",
+            put(handoff.PLACEHOLDER + "   secret"): "the placeholder with more on its line",
+            put("› [Pasted Content 1523 chars]"): "a collapsed paste",
+            put('› <hc from="t2c">secret'): "a Herdr message",
+            put("› ]11;rgb:1e1e/1e1e/1e1e"): "what looks like a terminal reply",
+            put("› [?62;22c"): "what looks like a terminal reply",
+            empty: None,
+        }
+        for screen, shape in cases.items():
+            with self.subTest(shape=shape):
+                self.assertEqual(handoff.text_shape(screen), shape)
+        self.assertIsNone(handoff.text_shape(None))
+
+
 class CoreReviewWorkerTests(WorkerReviewTests):
     def test_m3_session_start_is_utc_whatever_the_local_zone(self):
         import time as clock

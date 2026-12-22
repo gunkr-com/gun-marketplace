@@ -522,10 +522,14 @@ class ContextHandoffTests(unittest.TestCase):
                 self.fresh_wait((0, status, 5, FRESH))
             self.assertLess(self.waited, 0.1 + settle)
         # During the echo window only the old screen or the typed /clear may show.
-        for screen in (draft(OLD, "a\n  b\n  c"), None):
-            with self.assertRaisesRegex(RuntimeError, "No fresh, empty prompt"):
-                self.fresh_wait((0, "done", 5, screen))
-            self.assertLess(self.waited, 0.1)
+        with self.assertRaisesRegex(RuntimeError, "No fresh, empty prompt"):
+            self.fresh_wait((0, "done", 5, draft(OLD, "a\n  b\n  c")))
+        self.assertLess(self.waited, 0.1)
+        # An incomplete read shows nothing: it is read again, within the window only (0.6.7).
+        self.assertEqual(self.fresh_wait((0, "done", 5, None), (0.4, "idle", 5, FRESH))[0], 5)
+        with self.assertRaisesRegex(RuntimeError, "reported done|No fresh, empty prompt"):
+            self.fresh_wait((0, "done", 5, None))
+        self.assertLess(self.waited, handoff.CLEAR_ECHO + handoff.INPUT_SETTLE + 0.3)
 
     def test_blank_frame_right_after_clear_is_tolerated_briefly(self):
         # Codex 0.167.2 can render a blank frame between the old chat and the fresh welcome (live QA).
@@ -540,10 +544,20 @@ class ContextHandoffTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, r"\(blank\)"):
             self.fresh_wait((0, "working", 5, FRESH), (1, "working", 5, blank))
         self.assertAlmostEqual(self.waited, 1, delta=0.3)
-        # A footer-less screen with content is still rejected at once.
+        # So is a first frame whose prompt is not drawn yet (0.6.7); one that stays is final.
+        header = "  >_ OpenAI Codex\n\n  loading"
+        self.assertEqual(self.fresh_wait((0, "idle", 5, header), (0.4, "idle", 5, FRESH))[0], 5)
         with self.assertRaisesRegex(RuntimeError, "no prompt in the footer"):
-            self.fresh_wait((0, "idle", 5, "  >_ OpenAI Codex\n\n  loading"))
-        self.assertLess(self.waited, 0.1)
+            self.fresh_wait((0, "idle", 5, header))
+        self.assertAlmostEqual(self.waited, handoff.CLEAR_ECHO, delta=0.3)
+        # With any prompt line, even a bare one a draft may continue beneath, or a dialog it is final at once.
+        for rest in ("› my\n  own\n  long\n  draft\n  here", "›\n  my\n  own\n  long\n  draft", "› 1. Yes\n  2. No\n  a\n  b\n  c",
+                     "  Allow?\n  a\n  b\n  c\n  esc to cancel"):
+            with self.subTest(rest), self.assertRaisesRegex(RuntimeError, "no prompt in the footer"):
+                self.fresh_wait((0, "idle", 5, header + "\n" + rest), (0.4, "idle", 5, FRESH))
+            self.assertLess(self.waited, 0.1)
+        with self.assertRaisesRegex(RuntimeError, "changed before its first prompt showed"):
+            self.fresh_wait((0, "idle", 5, header), (0.4, "idle", 6, FRESH))
 
     def test_switch_survives_a_blank_frame_and_a_slow_startup(self):
         state = self.run_switch([(0, "idle", 5, "\n"), (0.4, "working", 5, FRESH), (20, "idle", 6, FRESH)])
