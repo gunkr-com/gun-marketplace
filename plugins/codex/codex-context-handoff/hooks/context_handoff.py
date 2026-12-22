@@ -56,6 +56,11 @@ STARTUP_GRACE = 5.0
 # that proof and Codex working, such a turn shares the startup wait's own deadline instead.
 PENDING_TURN_WAIT = 10.0
 TURN_FLUSH = 1.0  # after a held message is recorded, how long Codex may take to write its turn's task_complete
+TEXT_APPEARED = "Text appeared in the composer"
+NO_FRESH_FOOTER = "No fresh, empty prompt after /clear (no prompt in the footer)"
+REDRAW_WAIT = 2.0  # seconds a frame proven to be Codex redrawing its status lines (never a draft) may last
+MAX_REDRAWS = 2  # such frames waited out per handoff, all within the wait's own limit; the next one is final
+TEXT_TRACE = 3.0  # seconds a switch that stopped at such text logs whether it stays (never what it says)
 SETTLE = 2.0  # seconds the fresh chat must stay idle with an empty prompt before the continuation
 # Submitted as the whole prompt, this reaches the model and arms a handoff (and a Goal transfer) right away.
 NOW = {"handoff now", "핸드오프 지금"}
@@ -2399,6 +2404,37 @@ def composer_text(screen):
     return "" if COMPOSER.fullmatch(prompt) else prompt[1:].strip()
 
 
+# What a terminal answers to a query (colors, cursor position, device attributes), had it reached the prompt as text.
+TERMINAL_REPLY = re.compile(r"\]\d+;(?:rgba?:|\?)|\[\??\d+(?:;\d+)*[cRnu]")
+
+
+def text_shape(screen):
+    """The kind of text composer_text() sees (or where the placeholder went), for the log: always one of these fixed phrases, never the text."""
+    if screen is None:
+        return None
+    found = footer_prompt(screen)
+    if found is None:
+        shown = any(line.rstrip() == PLACEHOLDER for line in screen.splitlines())
+        return "the placeholder is on screen, but not as the footer's prompt" if shown else None
+    if not composer_text(screen):
+        return None
+    prompt, below = found
+    text = prompt[1:].strip()
+    if prompt.rstrip() == PLACEHOLDER:
+        return "the placeholder with a line directly beneath it"
+    if prompt.startswith(PLACEHOLDER):
+        return "the placeholder with more on its line"
+    if not text:
+        return "a bare prompt with a line directly beneath it"
+    if text.startswith("<hc"):
+        return "a Herdr message"
+    if text.startswith("[Pasted Content"):
+        return "a collapsed paste"
+    if TERMINAL_REPLY.search(text):
+        return "what looks like a terminal reply"
+    return "other text, several lines" if below.strip() else "other text, one line"
+
+
 def active_status(info):
     status = info.get("status") or {}
     return status.get("state") if status.get("app") == "codex" else None
@@ -3004,10 +3040,10 @@ def fresh_chat_problem(view, state, record, old_screen, cleared_turn, echo, cach
         draft = composer_text(screen) or ""
         if draft.startswith("<hc"):
             return None  # Herdr is pasting a worker message; its hook decides
-        return "Text appeared in the composer"
+        return TEXT_APPEARED
     if shown == "no prompt in the footer" and status == "working":
         if screen is not None and draft_above_footer(screen, old_screen):
-            return "Text appeared in the composer"
+            return TEXT_APPEARED
         if startup or turns == "pending":
             return None
         return "The fresh chat stayed busy without a prompt in the footer"
@@ -3021,14 +3057,52 @@ def fresh_turns(record, state, since):
     return None if since is None else (lambda: fresh_chat_turns(record, state, since))
 
 
+def redrawn_beneath(screen, before):
+    """Whether `screen` is the fresh screen `before` with only its status lines redrawn, one of them right beneath
+    the prompt line where a draft's second line would be: Codex moved or repeated them in a passing frame.
+
+    Positive proof that the prompt is still empty: the exact placeholder, every line above it as before, and
+    beneath it nothing but whole status lines that `before` showed beneath its own prompt. Any other line (a
+    draft, a dialog, a status Codex had not shown yet) is no proof."""
+    if screen is None or before is None or composer_text(before) != "":
+        return False
+    old = [line.rstrip() for line in before.rstrip().splitlines()]
+    new = [line.rstrip() for line in screen.rstrip().splitlines()]
+    index = footer_index(old)
+    if index is None or old[index] != PLACEHOLDER or new[:index + 1] != old[:index + 1]:
+        return False
+    status, beneath = {line for line in old[index + 1:] if line}, new[index + 1:]
+    if any(line.strip().startswith(DIALOG) or "esc to cancel" in line for line in status):
+        return False  # a dialog under the prompt is no status line
+    return bool(beneath and beneath[0]) and len(beneath) <= WRAPPED_FOOTER and all(
+        not line or line in status for line in beneath)
+
+
+def only_redrawn(view, before, cleared_turn):
+    """Whether an idle view is the last fresh view `before` with only its status lines redrawn beneath the prompt.
+    Herdr's turn and status time must be that view's own, except where Codex's one startup period ended in between
+    (working at the turn of /clear, then idle one turn later), which a fresh prompt may show too."""
+    if view is None or before is None or view[0] != "idle":
+        return False
+    same = before[0] == "idle" and view[1:3] == before[1:3]
+    started = before[0] == "working" and before[1] == cleared_turn and view[1] == cleared_turn + 1
+    return (same or started) and redrawn_beneath(view[3], before[3])
+
+
 def await_fresh_chat(record, state, old_screen, cleared_turn, cache, rebased=False, held_base=0, history_ok=False,
-                     since=None):
+                     since=None, before=None, began=None):
     """Return (turn, status time, screen) once the fresh chat has stayed idle at an empty prompt.
+
+    `before`: the last view of the fresh, empty prompt in this wait; a frame that only redraws that view's status
+    lines beneath the prompt is waited out, never sent into. Passed in, it is the settled view whose redraw the
+    recheck before the continuation just saw: nothing but that same prompt, turn and status time may follow, within
+    what is left of the wait that `began` then. A redraw never adds time or attempts: once one was waited out, a
+    wait that runs out is final.
 
     `rebased`: a later attempt in the same fresh chat (after a held worker message or a continuation
     that provably never arrived); the Herdr turn was re-read and there is no redraw echo any more.
     """
-    start = time.monotonic()
+    start = time.monotonic() if began is None else began
     evidence = prompt_hook_evidence(state, record)
     # Without proof that the takeover hook runs in this process, a long busy startup is not trusted.
     limit = startup_wait() if evidence else 12.0
@@ -3038,6 +3112,8 @@ def await_fresh_chat(record, state, old_screen, cleared_turn, cache, rebased=Fal
     log(f"waiting up to {limit:g}s for the fresh chat (prompt hook evidence: {'yes' if evidence else 'no'}"
         + (", same fresh chat as the previous attempt" if rebased else "") + ")")
     settled = shown = None
+    # A wait that starts from a settled view starts inside its redraw: only that very prompt may come back.
+    redraw = {"at": time.monotonic(), "turn": before[1:3]} if before else None
     echo = not rebased  # until Codex has redrawn: closed after CLEAR_ECHO or at the first fresh prompt
     startup = not rebased  # until the first fresh prompt, at most STARTUP_GRACE
     while True:
@@ -3046,13 +3122,38 @@ def await_fresh_chat(record, state, old_screen, cleared_turn, cache, rebased=Fal
         view = look(record)
         summary = describe(view, old_screen, history_ok)
         if summary != shown:
-            log(f"+{elapsed:.1f}s after /clear: {summary}")
+            shape = text_shape(view[3]) if view is not None else None
+            log(f"+{elapsed:.1f}s after /clear: {summary}" + (f" ({shape})" if shape else ""))
             shown = summary
         fresh = view is not None and prompt_state(view[3], old_screen, history_ok) == "fresh"
         echo = echo and elapsed < CLEAR_ECHO and not fresh
         startup = startup and elapsed < STARTUP_GRACE and not fresh
         problem = fresh_chat_problem(view, state, record, old_screen, cleared_turn, echo, cache, history_ok, startup,
                                      since, deadline)
+        if problem in {TEXT_APPEARED, NO_FRESH_FOOTER} and only_redrawn(view, before, cleared_turn):
+            # Everything but the screen was just checked; the prompt is still empty. Nothing is sent meanwhile.
+            if redraw is None and cache.get("redraws", 0) < MAX_REDRAWS:
+                cache["redraws"] = cache.get("redraws", 0) + 1
+                redraw = {"at": time.monotonic(), "turn": view[1:3]}
+                log(f"+{elapsed:.1f}s after /clear: the empty prompt has the previous frame's own status lines right "
+                    f"beneath it; waiting up to {REDRAW_WAIT:g}s for the whole prompt")
+            if redraw and view[1:3] == redraw["turn"] and time.monotonic() - redraw["at"] < REDRAW_WAIT \
+                    and elapsed < limit:
+                settled = None
+                time.sleep(POLL)
+                continue
+        # A Herdr message being pasted, or a turn whose prompt hook has not decided yet, is no judgement on the redraw:
+        # the guard stays armed and the hook holds it (then the retry below) or cancels, as without a redraw.
+        arriving = cache.get("turns") == "pending" or (
+            view is not None and view[3] is not None and (composer_text(view[3]) or "").startswith("<hc"))
+        if redraw and not problem and not arriving:
+            if view[0] != "idle" or view[1:3] != redraw["turn"] or not fresh \
+                    or screen_identity(view[3]) != screen_identity(before[3]):
+                # Final too, unless the prompt hook records within its usual moment that it held a worker message.
+                problem = "The fresh chat changed instead of showing the same empty prompt again after a redraw"
+            else:
+                redraw = None
+                log(f"+{elapsed:.1f}s after /clear: the same empty prompt is back; it must settle again from the start")
         if problem:
             message = f"{problem} {elapsed:.1f}s after /clear ({summary})."
             if not may_be_held(problem):
@@ -3063,19 +3164,23 @@ def await_fresh_chat(record, state, old_screen, cleared_turn, cache, rebased=Fal
             else:
                 until = deadline if view is not None and view[0] == "working" else None
             settle_change(state, record, held_base, "post-clear", message, fresh_turns(record, state, since), until)
+        if fresh:
+            before = view
         pending = cache.get("turns") == "pending"  # a prompt is on its way to its hook: never settle meanwhile
         if (view[0] == "idle" or (history_ok and view[0] == "done")) and fresh and not pending:
             if settled is None or settled[0] != view[1:]:
                 settled = (view[1:], now)
             elif now - settled[1] >= SETTLE:
                 log(f"+{elapsed:.1f}s after /clear: fresh chat settled at an empty, idle prompt")
+                cache["settled"] = view
                 return view[1:]
         else:
             settled = None
         if elapsed >= limit:
             message = f"The fresh chat did not settle at an idle prompt within {limit:g}s after /clear ({summary})."
-            # Never retried while a fresh-chat turn is still open: its prompt could still land.
-            if view[0] in {"working", "idle"} and view[3] is not None and composer_text(view[3]) == "" and not pending:
+            # Never retried while a fresh-chat turn is still open: its prompt could still land. Nor after a redraw.
+            if view[0] in {"working", "idle"} and view[3] is not None and composer_text(view[3]) == "" and not pending \
+                    and not cache.get("redraws"):
                 raise Retryable(message, "post-clear")
             raise RuntimeError(message)
         time.sleep(POLL)
@@ -3547,10 +3652,19 @@ def switch_chat(state):
                 disarm_guard(state, record)
             lock.close()  # released before any notice is typed into the terminal
             if failure is not None and not failure[1]:
+                announced = False
                 try:
-                    announce_failure(state, record)
+                    announced = announce_failure(state, record)
                 except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
                     log(f"failure notice kept for the next hook ({type(error).__name__}: {error})")
+                if announced:
+                    # Sent only into an empty prompt; from here the screen shows the notice, not that text.
+                    log("the prompt was already empty when the failure notice was sent; no text trace")
+                elif TEXT_APPEARED in str(failure[0]) or NO_FRESH_FOOTER in str(failure[0]):
+                    try:
+                        trace_text(record)
+                    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+                        log(f"text trace stopped ({type(error).__name__})")
 
 
 def report_failure(state, record, error):
@@ -3618,8 +3732,10 @@ def announce_failure(state, record):
     if not info or active_status(info) != "idle":
         return skip(f"status {active_status(info) if info else 'gone'}")
     screen = read_screen(terminal)
-    if screen is None or composer_text(screen) != "" or record["nonce"] in screen:
-        return skip("the composer is not empty or the screen is unreadable")
+    if screen is None:
+        return skip("the screen is unreadable")
+    if composer_text(screen) != "" or record["nonce"] in screen:
+        return skip(f"the composer is not empty: {text_shape(screen) or 'no empty prompt in the footer'}")
     turn = info.get("turn")
     if clear.get("typed_at") is None:
         if old_chat_turns(record, state)[0] not in {"same", "held"}:
@@ -3643,6 +3759,32 @@ def announce_failure(state, record):
         return skip(f"hc send failed: {type(error).__name__}")
     log(f"failure notice sent: {json.dumps(sent)}")
     return True
+
+
+def trace_text(record, seconds=TEXT_TRACE):
+    """After a switch stopped at text in the composer: log for a moment whether that text stays, changes or goes.
+    Read-only and after the guard and lock were released, so it decides nothing; only text_shape() is logged."""
+    start = time.monotonic()
+    last = None
+    while True:
+        info = terminal_info(record["terminal"], record["cwd"], record["pid"])
+        if not info:
+            log("text trace: the terminal no longer runs the original Codex")
+            return
+        screen = read_screen(record["terminal"])
+        text = composer_text(screen) if screen is not None else None
+        seen = (prompt_state(screen, None), text)
+        elapsed = time.monotonic() - start
+        if seen != last:
+            changed = bool(last and last[1] and text)
+            shape = text_shape(screen)
+            log(f"text trace +{elapsed:.1f}s: {seen[0]}" + (f" ({shape})" if shape else "")
+                + ("; the text changed" if changed else ""))
+            last = seen
+        if elapsed >= seconds:
+            log(f"text trace ended after {elapsed:.1f}s")
+            return
+        time.sleep(POLL)
 
 
 def notice_hook(payload, root, terminal):
@@ -3816,11 +3958,22 @@ def post_clear(record, state, context):
     cache = context.setdefault("cache", {})
     # Chats created since just before /clear: the fresh chat's rollout, once its first turn starts.
     since = (ledger.get("clear") or {}).get("intent_at") or typed_at
+    began = time.monotonic()
     settled = await_fresh_chat(record, state, old_screen, cleared_turn, cache, rebased, held_base, history_ok, since)
+    settled_view = cache.pop("settled", None)  # with its own status: `done` after a held message is never a redraw's
     set_stage(state, "fresh-ready")
     # Final recheck immediately before the continuation; a read Herdr reports incomplete is read again, briefly.
     view = ready_view(record)
     problem = fresh_chat_problem(view, state, record, old_screen, cleared_turn, False, cache, history_ok, since=since)
+    if problem in {TEXT_APPEARED, NO_FRESH_FOOTER} and cache.get("redraws", 0) < MAX_REDRAWS \
+            and only_redrawn(view, settled_view, cleared_turn):
+        # Codex redrew its status lines at this very moment: the whole wait and this recheck run once more.
+        cache["redraws"] = cache.get("redraws", 0) + 1
+        log("ready check: the empty prompt has the previous frame's own status lines right beneath it; settling again")
+        settled = await_fresh_chat(record, state, old_screen, cleared_turn, cache, True, held_base, history_ok, since,
+                                   settled_view, began)
+        view = ready_view(record)
+        problem = fresh_chat_problem(view, state, record, old_screen, cleared_turn, False, cache, history_ok, since=since)
     if problem and not may_be_held(problem):
         raise RuntimeError(f"{problem} just before the continuation ({describe(view, old_screen, history_ok)}).")
     ready = view is not None and (view[0] == "idle" or (history_ok and view[0] == "done"))
