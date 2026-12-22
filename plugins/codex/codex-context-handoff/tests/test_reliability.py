@@ -1565,12 +1565,92 @@ class FreshComposerTextTests(PostClearStartupTests):
                 self.assertLess(self.failed_at, 1.65)
             self.again()
         working = ("working", 5, 0, FRESH)
-        self.assertTrue(handoff.only_redrawn(("idle", 6, 9, self.PULLED), working, 5))
+        self.assertEqual(handoff.passing_frame(("idle", 6, 9, self.PULLED), working, 5), set())
+        self.assertEqual(handoff.passing_frame(("working", 5, 0, None), working, 5), set())
         for view, before in ((("idle", 7, 9, self.PULLED), working), (("idle", 5, 9, self.PULLED), working),
                              (("idle", 7, 9, self.PULLED), ("working", 6, 0, FRESH)),
                              (("done", 6, 9, self.PULLED), working), (None, working),
-                             (("idle", 6, 9, self.PULLED), None)):
-            self.assertFalse(handoff.only_redrawn(view, before, 5))
+                             (("working", 5, 0, self.PULLED), working), (("idle", 6, 9, self.PULLED), None)):
+            self.assertIsNone(handoff.passing_frame(view, before, 5))
+
+    def test_a_renewed_status_line_passes_only_when_the_next_screen_shows_it(self):
+        renewed = FRESH.replace("gpt · ~/work", "gpt · ~/work · main")
+        frame = renewed.replace("\n\n  gpt", "\n  gpt")
+        self.fresh_then((1.4, self.frame(frame)), (1.8, self.frame(renewed)))
+        self.assert_delivered_after(1.8)
+        self.again()
+        in_header = FRESH.replace("  >_ OpenAI", "  tip\n  >_ OpenAI")
+        for name, base, back in (("not shown again", FRESH, FRESH), ("only above the prompt", in_header, in_header)):
+            with self.subTest(name):
+                self.fresh_then((0.6, self.frame(base)), (1.4, self.frame(base.replace("\n\n  gpt", "\n  tip\n  gpt"))),
+                                (1.8, self.frame(back)))
+                self.assert_final()
+            self.again()
+
+    def test_after_the_fresh_prompt_only_an_unreadable_moment_passes(self):
+        header = FRESH.split(handoff.PLACEHOLDER)[0]
+        for name, screen in (("blank", BLANK), ("unreadable", None), ("no prompt yet", header)):
+            with self.subTest(name):
+                self.fresh_then((1.4, self.frame(screen)), (1.8, self.empty()))
+                if screen is None:
+                    self.assert_delivered_after(1.8)
+                else:  # a manual /clear or /new looks like this too
+                    self.assert_final("No fresh, empty prompt")
+            self.again()
+            with self.subTest(name + ", stays"):
+                self.fresh_then((1.4, self.frame(screen)))
+                self.assert_final("No fresh, empty prompt")
+                self.assertLess(self.failed_at, 1.4 + handoff.REDRAW_WAIT + 0.7)
+            self.again()
+            with self.subTest(name + ", then a draft"):
+                self.fresh_then((1.4, self.frame(screen)), (1.8, self.text()))
+                self.assert_final("Text appeared in the composer" if screen is None else "No fresh, empty prompt")
+            self.again()
+
+    def test_a_first_frame_without_the_prompt_waits_for_it(self):
+        header = FRESH.split(handoff.PLACEHOLDER)[0]
+        def keys():
+            self.cleared_at = self.clock.now
+            self.term.set(screen=header, status="idle")  # the third incident: idle at once, no prompt yet
+            self.clock.at(0.2, self.empty())
+            return {"turn": 5, "status": "idle"}
+        self.on_keys = keys
+        self.assert_delivered_after(0.2)
+        # The usual MCP startup after it: seen working, then idle one Herdr turn later.
+        self.again()
+        self.first_frames(header, (0.3, dict(screen=NO_FOOTER, status="working")), (2.0, dict(screen=FRESH, status="idle", turn=6)))
+        self.assert_delivered_after(2.0)
+        cases = {
+            "a turn no startup explains": ((0.4, dict(screen=FRESH, turn=6)),),
+            "another status time": ((0.4, dict(screen=FRESH, since=9)),),
+            "no status": ((0.4, dict(status=None)),),
+            "blocked": ((0.4, dict(status="blocked")),),
+        }
+        for name, later in cases.items():
+            self.again()
+            with self.subTest(name):
+                self.first_frames(header, *later)
+                self.assert_final("changed before its first prompt|reported|No fresh, empty prompt")
+        for name, rest in (("bare prompt", "›\n  my\n  own\n  long\n  draft"), ("choices", "  1. Yes\n  2. No"),
+                           ("indented choice", "  › Yes\n    No"), ("cancel hint", "  Press Enter to go on, Esc to cancel")):
+            self.again()
+            with self.subTest(name):
+                self.first_frames(header + rest, (0.2, dict(screen=FRESH)))
+                self.assert_final("No fresh, empty prompt|Text appeared")
+
+    def first_frames(self, first, *later):
+        def keys():
+            self.cleared_at = self.clock.now
+            self.term.set(screen=first, status="idle")
+            for seconds, fields in later:
+                self.clock.at(seconds, lambda fields=fields: self.term.set(**fields))
+            return {"turn": 5, "status": "idle"}
+        self.on_keys = keys
+
+    def test_an_unreadable_moment_while_codex_starts_up_passes(self):
+        self.fresh_then((0.7, lambda: self.term.set(status="working")), (3.0, self.frame(None)), (3.4, self.empty()),
+                        (5.0, lambda: self.term.set(status="idle", turn=6)))
+        self.assert_delivered_after(5.0)
 
     def test_a_redraw_that_stays_is_final_and_nothing_is_sent(self):
         for frame in (self.PULLED, self.DOUBLED, self.COVERED):
@@ -1595,8 +1675,10 @@ class FreshComposerTextTests(PostClearStartupTests):
             with self.subTest(name):
                 self.fresh_then((1.4, self.frame(screen)), (1.65, self.empty()))
                 self.assert_final()
-                self.assertLess(self.failed_at, 1.65)
-                self.assertIn("text trace ended", self.log)
+                # Beneath the intact placeholder a line may be a renewed status line: the next screen decides.
+                late = 0.3 if name in {"beneath the placeholder", "mixed with status"} else 0
+                self.assertLess(self.failed_at, 1.65 + late)
+                self.assertIn("no text trace" if late else "text trace ended", self.log)
                 for path in self.root.rglob("*"):
                     if path.is_file():
                         self.assertNotIn(self.SECRET_DRAFT, path.read_text(errors="replace"), path)
@@ -1604,7 +1686,7 @@ class FreshComposerTextTests(PostClearStartupTests):
             with self.subTest(name + ", during a redraw"):
                 self.fresh_then((1.4, self.frame(self.PULLED)), (1.9, self.frame(screen)), (2.15, self.empty()))
                 self.assert_final()
-                self.assertLess(self.failed_at, 2.2)
+                self.assertLess(self.failed_at, 2.2 + late)
             self.again()
 
     def test_only_the_unchanged_idle_prompt_ends_a_redraw(self):
@@ -1769,21 +1851,28 @@ class FreshComposerTextTests(PostClearStartupTests):
         self.assertIn("the placeholder is on screen, but not as the footer's prompt", self.log)
         self.assertIn("text trace +", self.log)
 
-    def test_redrawn_beneath_needs_the_previous_frame(self):
-        self.assertTrue(handoff.redrawn_beneath(self.PULLED, FRESH))
-        self.assertTrue(handoff.redrawn_beneath(self.DOUBLED, FRESH))
+    def test_passing_lines_needs_the_previous_frame(self):
+        history = "› <hc from: old prompt\n  tip\n\n" + FRESH
+        for screen, before in ((self.PULLED, FRESH), (self.DOUBLED, FRESH), (self.COVERED, FRESH), (None, FRESH)):
+            self.assertEqual(handoff.passing_lines(screen, before), set())
+        below = lambda line, base=FRESH: base.replace("\n\n  gpt", f"\n{line}\n  gpt")
+        self.assertEqual(handoff.passing_lines(below("  tip", history), history), {"  tip"})  # known only as history
         for name, screen, before in (
-            ("no previous frame", self.PULLED, None), ("unreadable", None, FRESH), ("the fresh prompt itself", FRESH, FRESH),
-            ("an old chat", self.PULLED, OLD), ("part of a status line", self.PULLED.replace("~/work", "~/wo"), FRESH),
-            ("dialog in the previous frame", FRESH.replace("\n\n  gpt · ~/work", "\n  › 1. Yes"),
-             FRESH.replace("  gpt · ~/work", "  › 1. Yes")),
-            ("cancel hint in the previous frame", FRESH.replace("\n\n  gpt · ~/work", "\n  esc to cancel"),
-             FRESH.replace("  gpt · ~/work", "  esc to cancel")),
+            ("no previous frame", self.PULLED, None), ("an old chat", self.PULLED, OLD),
+            ("a history prompt beneath", below("› <hc from: old prompt", history), history),
+            ("a history prompt instead of the placeholder", history.replace(handoff.PLACEHOLDER, "› <hc from: old prompt"), history),
+            ("a bare prompt", FRESH.replace(handoff.PLACEHOLDER, "›"), FRESH),
+            ("a dialog beneath", below("  › 1. Yes"), FRESH),
+            ("dialog in the previous frame", below("  › 1. Yes"), FRESH.replace("  gpt · ~/work", "  › 1. Yes")),
+            ("cancel hint in the previous frame", below("  esc to cancel"), FRESH.replace("  gpt · ~/work", "  esc to cancel")),
             ("previous frame already redrawn", self.PULLED, self.PULLED),
             ("previous frame held a draft", self.PULLED, FRESH.replace(handoff.PLACEHOLDER, "› x")),
+            ("a blank screen", BLANK, FRESH), ("a header alone", FRESH.split(handoff.PLACEHOLDER)[0], FRESH),
+            ("a choice beneath", below("  1. Yes"), FRESH), ("a cancel hint beneath", below("  Esc to cancel"), FRESH),
+            ("another header alone", "  Other header", FRESH),
         ):
             with self.subTest(name):
-                self.assertFalse(handoff.redrawn_beneath(screen, before))
+                self.assertIsNone(handoff.passing_lines(screen, before))
 
     def test_text_right_before_the_continuation_is_final(self):
         settle, original = [], handoff.ready_view
