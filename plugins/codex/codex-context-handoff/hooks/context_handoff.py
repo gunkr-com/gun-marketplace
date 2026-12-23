@@ -4125,14 +4125,20 @@ def model_step():
     return module
 
 
-def keep_model(record, state, view, check, done_ok):
+def keep_model(record, state, view, check, done_ok, held_base, turns):
     """Before the continuation: put the fresh chat back on the model and mode of the original chat's last turn,
     when that step applies (see `persistent_mode.apply`). Returns the view to continue from.
 
     The step types one Codex command into the verified, empty fresh chat, under the same checks as the
     continuation (`check`), and records itself in the ledger's `model` entry, so a retry never types it twice
     without proof. A command Codex did not confirm stops the handoff: it never continues on another model as
-    if nothing happened."""
+    if nothing happened.
+
+    The step takes several seconds. A verified worker message that the prompt hook holds meanwhile shows as
+    another Herdr turn or a new prompt line, which the step refuses like any other change; `settle_change`
+    then decides as it does just before the continuation: only a held message makes the switch retryable,
+    and the retry settles the chat again and finds the command in the ledger. A draft, a dialog, a person's
+    prompt, `handoff off` and a change nothing explains stay final."""
     step = model_step()
     try:
         result = step.apply(
@@ -4148,6 +4154,10 @@ def keep_model(record, state, view, check, done_ok):
             f"{error} To continue in that mode, type `{step.COMMAND}` in the fresh chat yourself, then ask it to "
             "read the handoff note."
         ) from None
+    except step.Stop as error:
+        if "Herdr counted another turn" in str(error) or may_be_held(str(error)):
+            settle_change(state, record, held_base, "post-clear", str(error), turns)
+        raise
     if result.outcome != "not-needed":
         set_stage(state, "model-kept", outcome=result.outcome)
     return result.view
@@ -4203,8 +4213,38 @@ def post_clear(record, state, context):
             f"{problem or 'The fresh chat changed'} just before the continuation "
             f"({describe(view, old_screen, history_ok)})."
         ), fresh_turns(record, state, since))
-    view = keep_model(record, state, view, lambda seen: fresh_chat_problem(
-        seen, state, record, old_screen, cleared_turn, False, cache, history_ok, since=since), history_ok)
+
+    def unsafe(seen):
+        """Why nothing may be typed into the fresh chat as `seen` shows it. Stricter than the wait after /clear,
+        which lets a prompt on its way to its hook pass: here only the empty placeholder will do."""
+        problem = fresh_chat_problem(seen, state, record, old_screen, cleared_turn, False, cache, history_ok,
+                                     since=since)
+        if problem:
+            return problem
+        if cache.get("turns") == "pending":
+            return "A prompt is starting in the fresh chat"
+        shown = prompt_state(seen[3], old_screen, history_ok)
+        if shown == "fresh":
+            return None
+        if (composer_text(seen[3]) or "").startswith("<hc"):
+            return "A prompt is starting in the fresh chat (a Herdr worker message is at its prompt)"
+        return f"No fresh, empty prompt after /clear ({shown})"
+
+    checked = view
+    view = keep_model(record, state, view, unsafe, history_ok, held_base, fresh_turns(record, state, since))
+    if view is not checked:
+        # The model step took seconds: the same check as before it, on a new read, right before the continuation.
+        stepped, view = view, ready_view(record)
+        problem = unsafe(view) if view is not None else "The terminal no longer runs the original Codex in this worktree"
+        same = not problem and (view[0] == "idle" or (history_ok and view[0] == "done")) \
+            and view[1:3] == stepped[1:3] and screen_identity(view[3]) is not None \
+            and screen_identity(view[3]) == screen_identity(stepped[3])
+        if not same:
+            final = (f"{problem or 'The fresh chat changed'} just before the continuation, after the model was "
+                     f"switched ({describe(view, old_screen, history_ok)}).")
+            if problem and not may_be_held(problem):
+                raise RuntimeError(final)
+            settle_change(state, record, held_base, "post-clear", final, fresh_turns(record, state, since))
     send_turn = view[1]
     update_ledger(state, lambda data: (data.update(phase="sending"), data["sends"].append(
         {"intent_at": time.time(), "turn": send_turn}
@@ -4291,7 +4331,8 @@ def hold_worker_message(state, record, payload, prompt, terminal):
 
 def mark_takeover(payload, root, terminal):
     """Stop this terminal's pending handoff on any prompt other than its exact continuation, except a
-    verified worker message, which is held for the fresh chat. Returns (notice, block reason)."""
+    verified worker message, which is held for the fresh chat. Returns (notice, block reason): a block
+    reason also for the handoff's own model command, had it been submitted as a prompt."""
     try:
         session, turn, nonce = (root / f"{terminal}.switch").read_text(encoding="utf-8").split()
         state = store_for(root, session, turn)
@@ -4317,6 +4358,20 @@ def mark_takeover(payload, root, terminal):
             return None, held
     chat = payload.get("session_id") or ""
     goal = goal_paused_line(state)
+    model = None if legacy else read_ledger(state).get("model")
+    command = model.get("command") if isinstance(model, dict) and model.get("intent_at") else None
+    if isinstance(command, str) and command and command in prompt:
+        # The switch typed its model command and it arrived here: Codex runs a slash command without this hook,
+        # so the command was submitted as a prompt, mixed with a draft. It must not run as one.
+        new_private_file(state.with_suffix(".cancelled"), (
+            f"the model command arrived mixed with other text in chat {chat if ID.fullmatch(chat) else 'unknown'}\n"
+            f"{goal}"
+        ))
+        return None, (
+            "Context handoff stopped: its model command arrived mixed with other text, so it was not run as a "
+            f"prompt. To continue in that mode, type `{command}` yourself, then ask this chat to read the handoff "
+            f"note at {state.with_suffix('.md')}." + (f" {goal}" if goal else "")
+        )
     new_private_file(state.with_suffix(".cancelled"), (
         f"a prompt was submitted in chat {chat if ID.fullmatch(chat) else 'unknown'} before the continuation\n{goal}"
     ))
