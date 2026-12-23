@@ -1,7 +1,7 @@
 {
   "name": "codex-context-handoff",
-  "version": "0.6.7",
-  "description": "Continue long Codex CLI tasks in a fresh chat in the same Herdr terminal, with a launcher, per-chat handoff off/on/status, opt-in transfer of an active Goal, bounded recovery of failed switches, Herdr worker messages held for the fresh chat, and a verified restore with a review of the terminal's Herdr workers.",
+  "version": "0.7.0",
+  "description": "Continue long Codex CLI tasks in a fresh chat in the same Herdr terminal, with a launcher, per-chat handoff off/on/status, opt-in transfer of an active Goal, an active Goal moved to a chat that Codex creates and resumes when a fresh chat could not recreate it, Persistent mode kept across the switch, bounded recovery of failed switches, Herdr worker messages held for the fresh chat, and a verified restore with a review of the terminal's Herdr workers.",
   "author": {
     "name": "gunkr-com",
     "url": "https://github.com/gunkr-com"

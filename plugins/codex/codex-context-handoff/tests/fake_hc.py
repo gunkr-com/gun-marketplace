@@ -54,6 +54,22 @@ def answered_rest(turn, text):
     ]
 
 
+def model_command(world, text):
+    """Codex's `/model <model> --reasoning=<effort>`: no turn and no prompt hook. Codex adds its answer to the
+    history as a cell of its own and the command leaves no prompt line (as seen with 0.179.0).
+    `model_reply` in the world file: `refuse` (an error cell) or `silent` (nothing) instead of the confirmation."""
+    codex = world["terminals"][world["codex"]]
+    model, _, effort = text[len("/model "):].partition(" --reasoning=")
+    reply = world.get("model_reply")
+    cell = {"refuse": "■ Model selection is not available", "silent": None}.get(
+        reply, f"• Model changed to {model} {effort} for this session only")
+    world.setdefault("model_commands", []).append({"session": world["session"], "text": text})
+    if cell:
+        body = world["screen"].split("\n" + PLACEHOLDER)[0]
+        world["screen"] = f"{body}\n{cell}\n\n{PLACEHOLDER}{STATUS}"
+    return {"started": False, "status": codex["status"]["state"], "turn": codex["turn"]}
+
+
 def screen_with(history, text, reply):
     body = history.split("\n" + PLACEHOLDER)[0]
     first = text.splitlines()[0][:60] if text else ""
@@ -75,7 +91,10 @@ class World:
         return self.data
 
     def __exit__(self, *_):
-        self.path.write_text(json.dumps(self.data))
+        # Replaced in one step: a test reads the file without the lock and must never see it half written.
+        fresh = self.path.with_name(self.path.name + ".new")
+        fresh.write_text(json.dumps(self.data))
+        os.replace(fresh, self.path)
         self.lock.close()
 
 
@@ -89,6 +108,8 @@ def main():
             codex = world["terminals"][world["codex"]]
             if "--if" in args and codex["status"]["state"] != args[args.index("--if") + 1]:
                 out, code = {"error": "status_mismatch"}, 1
+            elif args[-1].startswith("/model "):
+                out, code = model_command(world, args[-1]), 0
             else:
                 out, code = None, 0
                 context = {key: world[key] for key in ("session", "transcripts", "cwd", "hook_env", "script")}
