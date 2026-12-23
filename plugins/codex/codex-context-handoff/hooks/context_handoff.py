@@ -4,6 +4,7 @@
 import calendar
 import fcntl
 import hashlib
+import importlib.util
 import json
 import math
 import os
@@ -88,6 +89,8 @@ CONTROLS = {
 }
 GOAL_STATUSES = {"active", "paused", "blocked", "usage_limited", "budget_limited", "complete"}
 CONSENT = "goal-transfer.json"
+MODELS_CACHE = "models_cache.json"  # Codex's cached model list, in <CODEX_HOME>
+RESERVE_MODEL = "gpt-reserve"  # never counts as a model that offers the persistent effort (Codex 0.179.0)
 CLOSING = {"end session", "wrap up", "세션 종료", "마무리"}
 DONE = (".received", ".cancelled", ".closed")
 RESTART = (
@@ -535,19 +538,25 @@ def utc_now():
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
-def goals_db(transcript):
-    """`<CODEX_HOME>/goals_1.sqlite` for a `<CODEX_HOME>/sessions/YYYY/MM/DD/rollout-*.jsonl` transcript."""
-    override = os.environ.get("CODEX_HANDOFF_GOALS_DB")
-    if override:
-        return Path(override)
+def codex_home(transcript):
+    """`<CODEX_HOME>` for a `<CODEX_HOME>/sessions/YYYY/MM/DD/rollout-*.jsonl` transcript, else None."""
     path = Path(transcript)
     parents = path.parents
     if (
         path.name.startswith("rollout-") and len(parents) > 4 and parents[3].name == "sessions"
         and all(parent.name.isdigit() for parent in parents[:3])
     ):
-        return parents[4] / "goals_1.sqlite"
+        return parents[4]
     return None
+
+
+def goals_db(transcript):
+    """`<CODEX_HOME>/goals_1.sqlite` for a `<CODEX_HOME>/sessions/YYYY/MM/DD/rollout-*.jsonl` transcript."""
+    override = os.environ.get("CODEX_HANDOFF_GOALS_DB")
+    if override:
+        return Path(override)
+    home = codex_home(transcript)
+    return home / "goals_1.sqlite" if home else None
 
 
 def goal_state(transcript, session, trigger=None):
@@ -610,6 +619,88 @@ def goal_wait(folder, why, marker=".goal-wait"):
     if not new_private_file(folder / marker, why + "\n"):
         return {}
     return {"systemMessage": f"Context handoff is waiting: {why}. Codex auto-compaction will handle context."}
+
+
+def offers_persistent(model):
+    """Codex's own test (0.179.0 `supports_persistent`) on one entry of its cached model list."""
+    return (
+        model.get("visibility") == "list" and model.get("slug") != RESERVE_MODEL
+        and any(level.get("effort") == "persistent" for level in model.get("supported_reasoning_levels") or ())
+    )
+
+
+def fresh_chat_goals(transcript):
+    """Whether a chat opened by /clear can hold a Goal: `yes`, `no` or `unknown`.
+
+    Codex 0.179.0 starts every new chat (at launch, /clear, /new) with its Goal feature off while its model
+    list offers a model with the `persistent` reasoning effort; only a resumed or forked chat keeps its Goal
+    tools. Such a fresh chat has no create_goal, so a Goal paused for it could never be recreated. The list
+    is read from Codex's own cache, `<CODEX_HOME>/models_cache.json`. A cache that is missing or cannot be
+    read is `unknown`, and nothing is paused for a chat that may not take it. Only a transcript outside a
+    Codex home with no cache named (the Goal DB is then named by its own override) has no list to ask.
+    Codex keeps Goals for a new chat on its reserve model; the cache does not say which model a new chat
+    gets, so that case counts as `no` here too.
+    """
+    override = os.environ.get("CODEX_HANDOFF_MODELS_CACHE")
+    home = codex_home(transcript)
+    path = Path(override) if override else home / MODELS_CACHE if home else None
+    if path is None:
+        return "yes"
+    try:
+        models = json.loads(path.read_text(encoding="utf-8"))["models"]
+        if not isinstance(models, list):
+            return "unknown"
+        return "no" if any(offers_persistent(model) for model in models) else "yes"
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return "unknown"
+
+
+def goal_keep(transcript, row, trigger):
+    """Why an active Goal is not moved to a fresh chat, as (kind, sentence, dormant), or None if it may be.
+
+    `dormant` is evidence, not proof: an active Goal that Codex never counted a token or a second for, in a
+    turn the Goal did not start, is what a Goal looks like in a chat whose Goal feature is off, and also for
+    a moment right after a Goal was set. The request to pause it would only stop the turn, so it waits.
+    """
+    dormant = (
+        trigger != "goal" and row["tokens_used"] == 0 and row["time_used_seconds"] == 0
+        and row["updated_at_ms"] == row["created_at_ms"]
+    )
+    able = fresh_chat_goals(transcript)
+    if able == "no":
+        return "fresh", (
+            "this Codex opens new chats without Goal tools (it does while a model with the persistent reasoning "
+            "effort is offered), so the Goal could not be recreated in a fresh chat"
+        ), dormant
+    if able == "unknown":
+        return "unknown", (
+            f"Codex's model list ({MODELS_CACHE}) is missing or could not be read, so it is not known whether a "
+            "fresh chat could recreate the Goal"
+        ), dormant
+    if dormant:
+        return "dormant", (
+            "the Goal tools may be missing in this chat (a chat opened as a new chat in Codex 0.179 has none)"
+        ), dormant
+    return None
+
+
+def keep_recovery(keep, session):
+    """What to do about a Goal that Codex itself may not be running in this chat (see `goal_keep`)."""
+    return (
+        " Codex has counted no use for this Goal, so it may not be running here: if this chat has no Goal tools, "
+        f"exit Codex and reopen it with `codex resume {session}`; a resumed chat keeps them."
+    ) if keep[2] else ""
+
+
+def keep_notice(folder, keep, session):
+    """Say once per chat and reason why its Goal stays here; nothing is latched, so a later turn may transfer."""
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if not new_private_file(folder / f".goal-keep-{keep[0]}{'-dormant' if keep[2] else ''}", utc_now() + "\n"):
+        return None
+    return (
+        f"Context handoff is waiting: {keep[1]}. The Goal is left as it is and no handoff is started in this chat; "
+        "Codex auto-compaction will handle context." + keep_recovery(keep, session)
+    )
 
 
 # The only script shapes the transfer proof reads (see `script_goal_calls`).
@@ -1219,7 +1310,11 @@ def restore_check(payload, root, session):
         if new_private_file(folder / ".goal-reminded", ""):
             return {"decision": "block", "reason": restore_instruction(expected, "the transferred Goal does not exist yet.")}
         return finish(".goal-mismatch", "not recreated\n", (
-            "Goal not recreated; the old chat's Goal stays paused; create it with /goal."
+            f"Goal not recreated in this chat; the Goal of chat {expected['source_session']} stays paused. If this "
+            "chat has no create_goal tool (Codex 0.179 opens new chats without Goal tools while it offers a model "
+            f"with the persistent reasoning effort), exit Codex and reopen that chat with `codex resume "
+            f"{expected['source_session']}`, then submit `/goal resume` there; otherwise create the Goal here "
+            "with /goal."
         ))
     if recreated(row, expected):
         return finish(".goal-restored", restored_record(row, expected), None if row["status"] in {
@@ -1409,8 +1504,9 @@ def new_gate(state, record):
 def gate_hook(payload, root, terminal):
     """PreToolUse: arm a handoff at a tool boundary and hold the turn to it until the turn ends.
 
-    A chat with an active Goal arms a Goal transfer (consent needed); a chat with no Goal arms an
-    ordinary handoff (no consent, no Goal tool). A chat whose Goal is not active is left to Stop.
+    A chat with an active Goal arms a Goal transfer (consent needed), unless a fresh chat could not take
+    the Goal (`goal_keep`): then nothing is armed or held. A chat with no Goal arms an ordinary handoff
+    (no consent, no Goal tool). A chat whose Goal is not active is left to Stop.
     """
     session, turn = ids(payload)
     transcript = payload.get("transcript_path")
@@ -1449,8 +1545,14 @@ def gate_hook(payload, root, terminal):
     elif status != "row" or row["status"] != "active":
         return shown  # unknown state is reported by Stop once; a Goal that is not active is left to Stop
     else:
+        if transfer_blocked(folder, used):
+            return shown
+        keep = goal_keep(transcript, row, latest.get("trigger"))
+        if keep:
+            # Never held: the tool call runs, the Goal is not touched, and the chat is told once why.
+            return with_notice(shown, keep_notice(folder, keep, session) if check_chat(payload, terminal)[0] else None)
         consent = goal_consent(root)
-        if not consent or transfer_blocked(folder, used) or (
+        if not consent or (
             row["token_budget"] is not None and row["token_budget"] - row["tokens_used"] <= 0
         ):
             return shown  # the Stop hook reports a missing consent and exhausted budgets once
@@ -1785,6 +1887,13 @@ def arm_now(payload, root, terminal, prompt=None):
     if status == "row" and row["status"] != "active":
         goal = {"mode": "left", "arm": row}  # paused before this request: never recreated
     elif status == "row":
+        keep = goal_keep(transcript, row, (recent_turn(transcript) or {}).get("trigger"))
+        if keep:
+            return None, (
+                f"this chat's active Goal cannot move to a fresh chat: {keep[1]}. The Goal was not changed and "
+                "stays in this chat, where Codex auto-compaction handles context; a chat hands off without its "
+                f"Goal only after the Goal is cleared or complete.{keep_recovery(keep, session)}".rstrip(".")
+            )
         consent = goal_consent(root)
         if not consent:
             return None, "this chat has an active Goal and Goal transfer is off (submit `handoff goal transfer on`)"
@@ -1937,6 +2046,10 @@ def stop_hook(payload, root, terminal):
     elif status == "row":
         if transfer_blocked(folder, used):
             return {}  # a failed transfer, one in progress, or one put off until more context is used
+        keep = goal_keep(transcript, row, latest.get("trigger"))
+        if keep:
+            notice = keep_notice(folder, keep, session)
+            return {"systemMessage": notice} if notice else {}
         consent = goal_consent(root)
         if not consent:
             # A separate marker: turning transfer on later lets this chat try once.
@@ -2232,6 +2345,9 @@ def tool_hook(payload, root, terminal):
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     if not new_private_file(marker, ""):
         return {}
+    status, row = goal_state(transcript, session)
+    if status == "row" and row["status"] == "active" and goal_keep(transcript, row, latest.get("trigger")):
+        return {}  # no handoff follows in this chat, so the turn is not asked to end early for one
     return {"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": text}}
 
 
@@ -4000,6 +4116,43 @@ def ready_view(record):
         time.sleep(POLL)
 
 
+def model_step():
+    """`hooks/persistent_mode.py`, loaded by path: this script runs as `__main__`, not as a package."""
+    path = Path(__file__).resolve().with_name("persistent_mode.py")
+    spec = importlib.util.spec_from_file_location("codex_context_handoff_persistent_mode", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def keep_model(record, state, view, check, done_ok):
+    """Before the continuation: put the fresh chat back on the model and mode of the original chat's last turn,
+    when that step applies (see `persistent_mode.apply`). Returns the view to continue from.
+
+    The step types one Codex command into the verified, empty fresh chat, under the same checks as the
+    continuation (`check`), and records itself in the ledger's `model` entry, so a retry never types it twice
+    without proof. A command Codex did not confirm stops the handoff: it never continues on another model as
+    if nothing happened."""
+    step = model_step()
+    try:
+        result = step.apply(
+            record["transcript"], view, look=lambda: ready_view(record), check=check,
+            send=lambda text, guard: hc("send", "--json", *guard, record["terminal"], text, timeout=step.SEND_TIMEOUT),
+            saved=read_ledger(state).get("model"),
+            save=lambda entry: update_ledger(state, lambda data: data.__setitem__("model", entry)),
+            log=log, done_ok=done_ok,
+        )
+    except step.Unconfirmed as error:
+        set_stage(state, "model-unconfirmed")
+        raise RuntimeError(
+            f"{error} To continue in that mode, type `{step.COMMAND}` in the fresh chat yourself, then ask it to "
+            "read the handoff note."
+        ) from None
+    if result.outcome != "not-needed":
+        set_stage(state, "model-kept", outcome=result.outcome)
+    return result.view
+
+
 def post_clear(record, state, context):
     ledger = read_ledger(state)
     if "old_screen" not in context:
@@ -4050,6 +4203,8 @@ def post_clear(record, state, context):
             f"{problem or 'The fresh chat changed'} just before the continuation "
             f"({describe(view, old_screen, history_ok)})."
         ), fresh_turns(record, state, since))
+    view = keep_model(record, state, view, lambda seen: fresh_chat_problem(
+        seen, state, record, old_screen, cleared_turn, False, cache, history_ok, since=since), history_ok)
     send_turn = view[1]
     update_ledger(state, lambda data: (data.update(phase="sending"), data["sends"].append(
         {"intent_at": time.time(), "turn": send_turn}
@@ -4528,6 +4683,21 @@ def start_view(view, record):
     return (view[:3], identity) if identity and identity[-1] == PLACEHOLDER else None
 
 
+def goal_arrival(state, chat, transcript):
+    """For a handoff that moved a Goal, whether the receiving chat has it: `restored`, `pending`, or `missing`
+    once that chat's hooks stopped waiting for it. None for a handoff without a Goal. Reads only."""
+    if not state.with_suffix(".goal.json").is_file():
+        return None
+    folder = state.parent.parent / chat
+    if (folder / ".goal-restored").is_file():
+        return "restored"
+    path, expected = pending_restore(folder)
+    if path is None:
+        return "missing"
+    status, row = goal_state(transcript, chat) if expected else (None, None)
+    return "restored" if status == "row" and recreated(row, expected) else "pending"
+
+
 def check_start(record, state):
     """After the receipt, with the guard and lock released: did the receiving chat start to work? Watches for at most
     START_WAIT and leaves a chat that is still working alone. Only a receiving turn that finished with exactly the
@@ -4548,6 +4718,12 @@ def check_start(record, state):
     while True:
         verdict = watch.read()
         if verdict not in {"open", "unseen", "empty"}:
+            goal = goal_arrival(state, chat, transcript) if verdict == "started" else None
+            if goal == "pending" and time.monotonic() < deadline:
+                time.sleep(1.0)  # work without the Goal it was to recreate first is not a started handoff yet
+                continue
+            if goal in {"pending", "missing"}:
+                verdict = "work started, but the transferred Goal was not recreated in the receiving chat"
             note_start(state, verdict, chat, turn=turn)
             if verdict in {"blocked", "unclear"}:
                 start_notice(state, chat, "another hook refused its first prompt" if verdict == "blocked"

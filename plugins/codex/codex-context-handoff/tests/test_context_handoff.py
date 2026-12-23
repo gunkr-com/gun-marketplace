@@ -1567,6 +1567,8 @@ class GoalTransferTests(unittest.TestCase):
         home = self.root / "home"
         self.transcript = home / "sessions" / "2026" / "11" / "12" / "rollout-2026-11-12T00-00-00-session.jsonl"
         self.transcript.parent.mkdir(parents=True, exist_ok=True)
+        # A real Codex home has the model list; this one offers no model with the persistent effort.
+        (home / "models_cache.json").write_text(json.dumps({"models": [{"slug": "gpt", "visibility": "list"}]}))
         meta = dict(self.meta, payload=dict(self.meta["payload"], cwd=str(self.root)))
         self.write_events(meta, {"type": "event_msg", "payload": {"type": "task_started", "turn_id": "turn",
                           "turn_attribution": {"turn_trigger": "goal"}}}, *rows, event("token_count", info=usage(12)),
