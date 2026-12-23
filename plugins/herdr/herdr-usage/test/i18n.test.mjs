@@ -7,7 +7,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { LANG, LANGS, strings, windowName, groupName, sourceMessage, codesFromKorean, extraCreditLines, MESSAGE_CODES } from "../mod/shared/i18n.js";
+import { LANG, LANGS, strings, windowName, groupName, sourceMessage, codesFromKorean, extraCreditLines, retryReason, MESSAGE_CODES } from "../mod/shared/i18n.js";
 import { ago, until, windowState, shortLabel, statusText, methodText } from "../mod/shared/fmt.js";
 import { MESSAGES_KO, koText, msg } from "../lib/messages.mjs";
 import { accountSource, applyPoll } from "../lib/snapshot.mjs";
@@ -247,6 +247,16 @@ test("i18n: extra credit lines tell a balance, zero, none, off and unreadable ap
   assert.deepEqual(ai({ status: "ok", remaining: 1234567.891 }), ["AI credits 1,234,567.89", "AI 크레딧 1,234,567.89"]);
   assert.deepEqual(ai({ status: "ok", remaining: 0 }), ["AI credits 0", "AI 크레딧 0"]);
   assert.deepEqual(ai({ status: "unavailable" }), ["AI credits unavailable (could not be read)", "AI 크레딧 조회 불가"]);
+  // 0.1.10 says why there is no number; an unknown reason keeps the plain sentence.
+  assert.deepEqual(ai({ status: "unavailable", reason: "not_reported" }), ["AI credits not reported by the CLI", "AI 크레딧 정보 없음 (CLI 응답에 없음)"]);
+  assert.deepEqual(ai({ status: "unavailable", reason: "login_required" }), ["AI credits unavailable (check the Antigravity sign-in)", "AI 크레딧 조회 불가 (로그인 확인 필요)"]);
+  assert.deepEqual(ai({ status: "unavailable", reason: "http_429" }), ["AI credits unavailable (rate-limited, retrying later)", "AI 크레딧 조회 불가 (요청 제한, 잠시 후 재시도)"]);
+  for (const reason of ["quota_timeout", "quota_deadline_exceeded", "quota_command_failed"]) {
+    assert.deepEqual(ai({ status: "unavailable", reason }), ["AI credits unavailable (temporary read failure, will be read again)", "AI 크레딧 일시 조회 실패 (다시 조회 예정)"]);
+  }
+  for (const reason of ["quota_command_invalid", "quota_unavailable", "toString", 5]) {
+    assert.deepEqual(ai({ status: "unavailable", reason }), ["AI credits unavailable (could not be read)", "AI 크레딧 조회 불가"]);
+  }
   const extra = (x) => both({ extra_usage: x }).flat();
   assert.deepEqual(extra({ state: "on", used: "12.34", limit: "50.00", currency: "USD" }),
     ["Extra usage on · 12.34 USD used / 50.00 USD monthly limit", "추가 사용 켜짐 · 12.34 USD 사용 / 월 한도 50.00 USD"]);
@@ -323,4 +333,17 @@ test("installer language: option, else saved, else Korean for an earlier install
     fs.writeFileSync(path.join(P.usage, "bin", "herdr-usage"), "#!/usr/bin/env node\n");
     assert.equal(existingInstall(P, {}), true);
   } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
+
+test("i18n: a retrying source says why in words, and repeated failures are counted", () => {
+  assert.equal(statusText("retrying", "en"), "Retrying");
+  assert.equal(statusText("retrying", "ko"), "재시도 중");
+  assert.equal(retryReason("quota_deadline_exceeded", "en"), "no answer in time");
+  assert.equal(retryReason("quota_timeout", "ko"), "응답 지연");
+  assert.equal(retryReason("quota_command_failed", "en"), "read failed");
+  assert.equal(retryReason("quota_command_failed", "ko"), "조회 실패");
+  assert.equal(retryReason("http_429", "en"), null);
+  assert.equal(retryReason(null, "ko"), null);
+  assert.equal(strings("en").failedRuns(3), "failed 3 times in a row");
+  assert.equal(strings("ko").failedRuns(3), "연속 실패 3회");
 });

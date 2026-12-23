@@ -1,6 +1,7 @@
 // Build the normalized snapshot. Account usage sources are polled automatically
 // every POLL_S (Claude: CLAUDE_POLL_S); statusline captures and local Ollama are read every run.
 // A failed poll keeps the last good groups and their original observed_at.
+// A temporary failure is read again on the next run, a few times in a row.
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -22,15 +23,25 @@ const SOURCE_POLL_S = { claude: CLAUDE_POLL_S };
 /** Automatic poll interval for one network source. */
 export const pollInterval = (name) => SOURCE_POLL_S[name] ?? POLL_S;
 
+// A temporary failure (`transient` in a source's result: a CLI run that timed out or
+// ended without an answer) is read again on the collector's next run, not after the
+// full interval, at most TRANSIENT_RETRIES times in a row. Herdr runs the collector
+// every 60 s and a failed read can take 40 s of that, so the wait counts from its end.
+export const TRANSIENT_RETRY_S = 15;
+export const TRANSIENT_RETRIES = 2;
+const retrySoon = (src) => src?.transient >= 1 && src.transient <= TRANSIENT_RETRIES;
+
 /**
  * Whether a network source should be read now. `due` waits the source's automatic
- * interval, `refresh` (manual) only MIN_FORCED_S; both honor retry_until. Every
- * attempt sets fetched_at, so a manual read also restarts the automatic clock.
+ * interval, or only TRANSIENT_RETRY_S after a temporary failure; `refresh` (manual)
+ * always waits MIN_FORCED_S; both honor retry_until. Every attempt sets fetched_at,
+ * so a manual read also restarts the automatic clock.
  */
 export function isDue(name, src, mode, now) {
   if (src?.retry_until && src.retry_until > now) return false;
   const age = now - (src?.fetched_at ?? 0);
-  return mode === "refresh" ? age >= MIN_FORCED_S : mode === "due" ? age >= pollInterval(name) : false;
+  if (mode === "refresh") return age >= MIN_FORCED_S;
+  return mode === "due" ? age >= (retrySoon(src) ? TRANSIENT_RETRY_S : pollInterval(name)) : false;
 }
 const STALE = { codex: 900, claude: 1800, agy: 1800, ollama: 900 };
 
@@ -67,6 +78,9 @@ export function applyPoll(prevSrc, res, now) {
     message_ko: res.message_ko,
     last_error: res.last_error ?? null,
     retry_until: res.retry_until ?? null,
+    // Polls in a row without an answer, and polls in a row that asked to be read again soon.
+    failures: res.groups?.length ? 0 : (prevSrc?.failures ?? 0) + 1,
+    transient: res.transient === true ? (prevSrc?.transient ?? 0) + 1 : 0,
     last_good: lastGood,
   };
 }
@@ -81,7 +95,10 @@ function networkSource(name, st, now) {
   const s = st[name];
   if (!s) return { status: "unavailable", ...msg(["not_polled"], name), method: null, observed_at: null, fetched_at: null, stale_after_s: STALE[name], last_error: null, groups: [] };
   const groups = s.last_good?.groups ?? [];
-  const status = s.status;
+  // A temporary failure with a recent answer behind it is shown as retrying, with that
+  // answer's own time. Once the quick retries are used up it is an error like any other.
+  const recent = s.last_good?.observed_at != null && now - s.last_good.observed_at <= STALE[name];
+  const status = s.status === "error" && retrySoon(s) && groups.length && recent ? "retrying" : s.status;
   return {
     status,
     ...withNotes(s.message_codes, s.message_ko, status !== "ok" && groups.length ? ["showing_last"] : [], name),
@@ -90,6 +107,7 @@ function networkSource(name, st, now) {
     fetched_at: s.fetched_at,
     stale_after_s: STALE[name],
     last_error: s.last_error,
+    failures: s.failures ?? 0,
     groups,
   };
 }
@@ -182,11 +200,15 @@ export async function buildSnapshot({ mode = "due" } = {}) {
   return snap;
 }
 
-/** Single-flight: a concurrent run waits for the running one, then returns its snapshot. */
-export async function snapshotCommand(mode) {
+/** Single-flight: a concurrent run waits for the running one, then returns its snapshot.
+ *  The wait ends before the mods' 45 s limit; a run still going then is reported as
+ *  busy, not answered with the older file as if it were the new result. */
+export async function snapshotCommand(mode, { waitMs = 42_000, stepMs = 250 } = {}) {
   const r = await withLock("collector", 90_000, () => buildSnapshot({ mode }));
   if (r) return r;
   const lock = path.join(path.dirname(collectorStatePath()), "collector.lock");
-  for (let i = 0; i < 120 && fs.existsSync(lock); i++) await new Promise((res) => setTimeout(res, 250));
-  return readJson(snapshotPath()) ?? { schema: 1, generated_at: nowS(), busy: true, sources: {}, contexts: [], local: {} };
+  const until = Date.now() + waitMs;
+  while (fs.existsSync(lock) && Date.now() < until) await new Promise((res) => setTimeout(res, stepMs));
+  const busy = { schema: 1, generated_at: nowS(), busy: true, sources: {}, contexts: [], local: {} };
+  return fs.existsSync(lock) ? busy : readJson(snapshotPath()) ?? busy;
 }

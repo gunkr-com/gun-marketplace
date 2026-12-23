@@ -4,7 +4,7 @@ import { View, div, svg, image } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { theme, props, closeOverlay, exec, readTextFile, shared, setShared, focused, panes } from "herdr";
 import { NODE, USAGE_HOME, SOURCES, SHARED_KEY, now, ago, until, clock, windowState, fmtPct, barColor, isStale, statusText, methodText, newest, focusedContext } from "./fmt.js";
-import { strings, windowName, groupName, sourceMessage, extraCreditLines } from "./i18n.js";
+import { strings, windowName, groupName, sourceMessage, extraCreditLines, retryReason } from "./i18n.js";
 
 const L = strings();
 // Column widths fit the longer of the English and Korean copy.
@@ -79,7 +79,10 @@ export default class GunUsageDetail extends View {
     const meta = [];
     if (s?.observed_at) meta.push(`${observedLabel} ${clock(s.observed_at)} (${ago(s.observed_at, n)})`);
     if (s?.fetched_at && s.method !== "statusline") meta.push(L.lastTry(clock(s.fetched_at, false)));
-    if (s?.last_error) meta.push(L.error(s.last_error));
+    // Retrying is not an error yet: say why in words, without the error code.
+    if (status === "retrying") { const why = retryReason(s.last_error); if (why) meta.push(why); }
+    else if (s?.last_error) meta.push(L.error(s.last_error));
+    if (s?.failures > 1) meta.push(L.failedRuns(s.failures));
 
     const body = [];
     if (!groups.length) body.push(div().text_color(t.dim).child(sourceMessage(src.id, s) ?? L.srcWaiting(src.name)));

@@ -25,7 +25,7 @@ const S = {
     expired: "Reset · awaiting data",
     expiredShort: "reset",
     unknown: "Unknown",
-    status: { ok: "OK", unavailable: "Waiting", connect_needed: "Connect needed", error: "Error" },
+    status: { ok: "OK", unavailable: "Waiting", connect_needed: "Connect needed", error: "Error", retrying: "Retrying" },
     method: { "app-server": "Live query", rollout: "Codex turn log", statusline: "Session data", "device-key": "Live query", "api-key": "Live query", "oauth-api": "Live query", "quota-api": "Live query" },
     // bar
     labelLeft: (l) => `${l} left`,
@@ -50,6 +50,8 @@ const S = {
     observed: { statusline: "Session data", rollout: "Codex log", other: "Fetched" },
     lastTry: (c) => `Last try ${c}`,
     error: (e) => `Error: ${e}`,
+    failedRuns: (n) => `failed ${n} times in a row`,
+    retryWhy: { slow: "no answer in time", failed: "read failed" },
     srcWaiting: (name) => `Waiting for ${name}`,
     plan: (p) => `Plan ${p}`,
     sessions: (n) => (n === 1 ? "1 session" : `${n} sessions`),
@@ -58,6 +60,7 @@ const S = {
     credits: (c) => `Credits ${c.unlimited ? "unlimited" : c.has_credits ? c.balance ?? "available" : "none"}`,
     purchased: (b) => `Purchased balance $${b}`,
     aiCredits: (n) => `AI credits ${n ?? "unavailable (could not be read)"}`,
+    aiCreditsWhy: { not_reported: "AI credits not reported by the CLI", login: "AI credits unavailable (check the Antigravity sign-in)", rate_limited: "AI credits unavailable (rate-limited, retrying later)", retry: "AI credits unavailable (temporary read failure, will be read again)" },
     extraUsage: { on: "Extra usage on", off: "Extra usage off (balance not reported)", none: "Extra usage credits none", unknown: "Extra usage unknown (not reported)" },
     extraSpent: (used, limit) => ` · ${used} used${limit != null ? ` / ${limit} monthly limit` : ""}`,
     localUnknown: "Local status unknown",
@@ -82,7 +85,7 @@ const S = {
     expired: "리셋됨 · 새 값 대기",
     expiredShort: "리셋됨",
     unknown: "알 수 없음",
-    status: { ok: "정상", unavailable: "대기", connect_needed: "연결 필요", error: "오류" },
+    status: { ok: "정상", unavailable: "대기", connect_needed: "연결 필요", error: "오류", retrying: "재시도 중" },
     method: { "app-server": "실시간 조회", rollout: "Codex 턴 기록", statusline: "세션 수신", "device-key": "실시간 조회", "api-key": "실시간 조회", "oauth-api": "실시간 조회", "quota-api": "실시간 조회" },
     labelLeft: (l) => `${l} 남음`,
     labelLeftLowest: (l) => `${l} 남음 (최저)`,
@@ -105,6 +108,8 @@ const S = {
     observed: { statusline: "세션 수신", rollout: "Codex 기록", other: "조회" },
     lastTry: (c) => `마지막 시도 ${c}`,
     error: (e) => `오류: ${e}`,
+    failedRuns: (n) => `연속 실패 ${n}회`,
+    retryWhy: { slow: "응답 지연", failed: "조회 실패" },
     srcWaiting: (name) => `${name} 대기`,
     plan: (p) => `플랜 ${p}`,
     sessions: (n) => `세션 ${n}개`,
@@ -113,6 +118,7 @@ const S = {
     credits: (c) => `크레딧 ${c.unlimited ? "무제한" : c.has_credits ? c.balance ?? "있음" : "없음"}`,
     purchased: (b) => `구매 잔액 $${b}`,
     aiCredits: (n) => `AI 크레딧 ${n ?? "조회 불가"}`,
+    aiCreditsWhy: { not_reported: "AI 크레딧 정보 없음 (CLI 응답에 없음)", login: "AI 크레딧 조회 불가 (로그인 확인 필요)", rate_limited: "AI 크레딧 조회 불가 (요청 제한, 잠시 후 재시도)", retry: "AI 크레딧 일시 조회 실패 (다시 조회 예정)" },
     extraUsage: { on: "추가 사용 켜짐", off: "추가 사용 꺼짐 (잔액 정보 없음)", none: "추가 사용 크레딧 없음", unknown: "추가 사용 알 수 없음 (응답에 정보 없음)" },
     extraSpent: (used, limit) => ` · ${used} 사용${limit != null ? ` / 월 한도 ${limit}` : ""}`,
     localUnknown: "로컬 상태 모름",
@@ -316,6 +322,12 @@ export function groupName(g, lang = LANG) {
   return g?.label ?? null;
 }
 
+/** While a source is retrying: why, in words (the code stays in the snapshot). Null when unknown. */
+export function retryReason(code, lang = LANG) {
+  const why = code === "quota_timeout" || code === "quota_deadline_exceeded" ? "slow" : code === "quota_command_failed" ? "failed" : null;
+  return why ? strings(lang).retryWhy[why] : null;
+}
+
 // ---- Extra credits -----------------------------------------------------------
 
 /** 1234 -> "1,234"; at most two decimals. */
@@ -324,8 +336,13 @@ const grouped = (n) => {
   return int.replace(/\B(?=(\d{3})+(?!\d))/g, ",") + (dec ? `.${dec}` : "");
 };
 
+/** Why there is no AI credit number: the collector's reason code -> which sentence says it. */
+const CREDIT_WHY = { not_reported: "not_reported", login_required: "login", http_429: "rate_limited",
+  quota_timeout: "retry", quota_deadline_exceeded: "retry", quota_command_failed: "retry" };
+
 /** Lines for credits beyond the plan (Claude extra usage, Antigravity AI credits).
- *  Snapshots from before 0.1.9 have neither field and get no line. */
+ *  Snapshots from before 0.1.9 have neither field and get no line; before 0.1.10
+ *  an unreadable balance has no reason and keeps the plain sentence. */
 export function extraCreditLines(g, lang = LANG) {
   const L = strings(lang);
   const lines = [];
@@ -337,7 +354,8 @@ export function extraCreditLines(g, lang = LANG) {
     lines.push((L.extraUsage[x.state] ?? L.extraUsage.unknown) + (spent ? L.extraSpent(money(x.used), money(x.limit)) : ""));
   }
   const c = g?.ai_credits;
-  if (c) lines.push(L.aiCredits(c.status === "ok" && typeof c.remaining === "number" ? grouped(c.remaining) : null));
+  if (c && c.status === "ok" && typeof c.remaining === "number") lines.push(L.aiCredits(grouped(c.remaining)));
+  else if (c) lines.push(L.aiCreditsWhy[CREDIT_WHY[c.reason]] ?? L.aiCredits(null));
   return lines;
 }
 
