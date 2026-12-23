@@ -604,6 +604,17 @@ class Apply(Case):
                 self.assertIn("typed again", str(stopped.exception))
                 self.assertEqual((len(chat.sent), chat.looks), (1, 13))
 
+    def test_an_error_line_from_before_the_command_is_not_its_answer(self):
+        # The fresh chat may open with an error of its own (a tool server that did not start, say).
+        startup = "■ MCP client for `docs` failed to start"
+        self.assertIsNone(mode.answer(screen(startup), mode.counts(screen(startup))))
+        chat = Chat(startup)
+        result = self.apply(chat)
+        self.assertEqual((result.outcome, len(chat.sent), chat.saved[0]["before"]), ("confirmed", 1, dict(ZERO, errors=1)))
+        chat = Chat(startup, on_send=nothing)
+        with self.assertRaisesRegex(mode.Unconfirmed, "showed no confirmation"):  # silence, not a refusal
+            self.apply(chat)
+
     def test_any_other_refusal_is_not_typed_again(self):
         chat = Chat(on_send=[answers(UNAVAILABLE), confirm])
         with self.assertRaises(mode.Unconfirmed):
