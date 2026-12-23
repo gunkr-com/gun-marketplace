@@ -91,7 +91,10 @@ class World:
         return self.data
 
     def __exit__(self, *_):
-        self.path.write_text(json.dumps(self.data))
+        # Replaced in one step: a test reads the file without the lock and must never see it half written.
+        fresh = self.path.with_name(self.path.name + ".new")
+        fresh.write_text(json.dumps(self.data))
+        os.replace(fresh, self.path)
         self.lock.close()
 
 

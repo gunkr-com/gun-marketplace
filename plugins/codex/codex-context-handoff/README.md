@@ -11,7 +11,7 @@ codex plugin marketplace add gunkr-com/gun-marketplace
 codex plugin add codex-context-handoff@gun-marketplace
 ```
 
-Open a new Codex CLI session. Review the plugin's `Stop`, `PreToolUse`, `PostToolUse`, and `UserPromptSubmit` hooks in `/hooks` before trusting them. A plugin update that changes the hooks must be trusted again; 0.4.0 adds `PreToolUse`, and until it is trusted the tool-call gate below does not run. Trust 0.6.8 again after updating.
+Open a new Codex CLI session. Review the plugin's `Stop`, `PreToolUse`, `PostToolUse`, and `UserPromptSubmit` hooks in `/hooks` before trusting them. A plugin update that changes the hooks must be trusted again; 0.4.0 adds `PreToolUse`, and until it is trusted the tool-call gate below does not run. Trust 0.7.0 again after updating.
 
 Install changes as a new plugin version and trust its hooks again. Do not edit the installed copy under `~/.codex/plugins/cache/`: Codex then treats the plugin as changed ("hook approval required") and skips its hooks until they are trusted again, so a handoff can lose its note silently (its `Stop` hook never runs). A chat keeps the hooks it loaded at start; new behavior applies to chats started (or resumed) after the update is installed and trusted.
 
@@ -90,7 +90,7 @@ A Codex Goal starts its next turn as soon as a turn ends, so a chat with an acti
 
 - **No Goal:** the ordinary handoff, held at a tool call since 0.5.0 (see Long turns).
 - **Goal not active** (paused, blocked, usage- or budget-limited, complete): the usual handoff, asking the model to leave the Goal alone. If the Goal changes during the handoff turn, nothing is handed off.
-- **Active Goal that a fresh chat could not take (0.6.8):** no handoff request and no held tool call, whatever the transfer setting; see "Codex 0.179: a Goal stays, Persistent mode moves".
+- **Active Goal that a fresh chat could not take:** with transfer on, the Goal moves to a chat that Codex creates and resumes (0.7.0); see "A Goal moves to a resumed chat". When that is not possible, no handoff request and no held tool call (0.6.8); see "Codex 0.179: a Goal stays, Persistent mode moves".
 - **Active Goal, transfer off:** no handoff request. The chat shows once that it is waiting and Codex auto-compaction handles context. If transfer is turned on later, the chat's next Goal turn past the threshold gets the transfer request.
 - **Active Goal, transfer on, at a tool call (0.4.0):** a Goal turn can run for hours, and a note in the model's context was not enough (one chat went from 40% to 82% in one turn). So the `PreToolUse` hook arms the transfer at the first tool call past the threshold: it denies that call (it never runs) and gives the request below as the reason. Until the turn ends, it allows `get_goal`, one `update_goal` with status `paused`, and at most 3 other tool calls to reach a safe checkpoint (`CODEX_CONTEXT_HANDOFF_CHECKPOINT_CALLS`, 0 to 10); `create_goal`, any other `update_goal`, and further work are denied. It reads the Goal DB at every call, so once the armed Goal is no longer active it denies everything but `get_goal` (code mode's `exec` included) until the model gives its final answer. A running tool is never interrupted. The hold ends early, and the attempt is put off with a message, when a prompt, a steer, or a Herdr message (verified worker messages included, by default) arrives before the pause (your input wins), when auto-compaction brings the context back under the threshold, or after 12 denied calls. A put-off attempt is retried after 5 more percentage points of context use, three attempts per chat at most; one that ends after the pause fails closed as described below. If the turn then ends without the note, its Stop hook asks once more with the same nonce. A handoff armed in a turn that ended without its note and without Stop (an interrupt) is settled the same way at the next hook check, so it never stays pending.
 - **Active Goal, transfer on, at Stop:** the request also asks the model to call `get_goal`, then `update_goal` with `paused`, and print both results. The plugin checks the transcript after its own request (no prompt, steer or `/goal` change from you after it; exactly one `update_goal` and no `create_goal`; an active then a paused result for the same Goal from `update_goal`) and that the DB shows the same paused Goal (same Goal ID, budget, token count and time). It then saves the objective, the remaining token budget (if any) and the counters with the note, and switches. The fresh chat is asked to call `create_goal` with exactly that objective and `token_budget`; its next Stop checks the DB once, reminds at most once, and reports a mismatch without fixing it. Counters restart in the fresh chat; the note and the plugin data keep the per-chat and total counters.
@@ -111,7 +111,44 @@ Each chat gets at most one transfer that reaches the pause (a put-off attempt do
 
 Live checks for 0.4.0 (isolated Codex home, shipped 40% threshold with a reduced context window) covered a nested `exec_command` denied by the gate with the full request, the native `get_goal` and `update_goal` that followed, and a below-threshold transfer asked for in words through the helper, recreated in the fresh chat with the exact remaining budget and continued natively to completion. Earlier live checks cover a 20-second MCP startup, draft and submitted-prompt takeover, a 0.2.0-to-0.3.0 handoff through shared plugin data, and an active Goal's pause, exact remaining-budget recreation and native continuation to completion. Goal checks used a test-only 1% threshold; the shipped default remains 40%. Concurrent Stop-hook provenance and long transcripts also have automated regression coverage.
 
+## A Goal moves to a resumed chat (0.7.0)
+
+Codex 0.179.0 gives a chat opened by `/clear` no Goal tools while a model with the `persistent` reasoning effort is offered, but a chat that is resumed keeps them, with its model, effort and permissions. From 0.7.0 an active Goal in that situation is no longer left behind at the threshold: it moves to a clean chat that Codex itself creates and opens with its own `/resume <id>`, in the same terminal and Codex process.
+
+**When.** All of these hold, else the Goal stays as in 0.6.8 (next section):
+
+- Codex's model list offers a model with the `persistent` effort (a list that is missing or unreadable is never enough).
+- The Goal is active and Codex is counting its use.
+- Goal transfer is on (`handoff goal transfer on`), and the Goal's token budget is not used up.
+- The original chat's last turn ran with settings a new chat can be given exactly: full access (`danger-full-access` with the permission profile Codex records for it), a one-word approval policy and a reviewer. A chat in a read-only or workspace-write sandbox, with a named or managed permission profile, or with separate file or network rules keeps its Goal.
+
+**What happens.**
+
+1. *Before the Goal is touched*, the hook asks Codex for the chat: it runs `codex app-server` (the same program as the terminal's Codex) for a moment in the chat's folder, starts a thread on the model, effort, approval policy, reviewer and sandbox of the original chat's last turn, and adds one fixed line so that Codex saves it. No turn runs and no model is called. The saved chat is read back: it must be empty and hold exactly those settings, never wider ones. If any of this fails, or takes more than about 6 seconds, nothing is armed and the Goal stays; the chat is told once why, and it is not tried again for 10 minutes (`handoff now` tries again at once).
+2. The transfer then runs as before: the model pauses the Goal, the note is written with the exact objective and what is left of the budget, and the cancellation hold runs.
+3. The switch checks that the created chat is still the untouched chat it created, reads the original chat once more, and types `/resume <id>` where it used to type `/clear`.
+4. The continuation is sent as before. Its `UserPromptSubmit` hook runs it only in that very chat (by its id), on the original model, with the settings it was created with. In any other chat it is blocked and the handoff stops.
+5. In the created chat no tool runs, a Goal tool included, until the turn's own record shows the original chat's model, effort, approvals and permissions, exactly. A turn that runs with anything else gets no tool at all, the Goal is not recreated, and the model is told to say so. Your own next prompt ends this check.
+6. The chat recreates the Goal with the exact objective and remaining budget, as in every transfer.
+
+Nothing of the original chat's context is copied: the created chat holds the one fixed line and then the continuation, which points at the note. The original chat keeps its paused Goal and can be opened again with `/resume <its id>`.
+
+The model command of 0.6.8 is not typed on this route: the chat is created on the original chat's model and effort, whatever they are, and Codex restores them when it resumes the chat.
+
+**Limits.**
+
+- Only the settings named above are carried over, and only when they can be carried over exactly. Anything else (a service tier, a collaboration mode chosen for one chat, extra directories) starts as Codex resumes the chat.
+- The created chat exists before the Goal is paused. If the handoff is cancelled or fails before `/resume`, the chat stays in Codex's list of chats, unused; the next attempt in the same original chat uses it again while it is still untouched. The plugin never deletes a chat.
+- Creating the chat starts Codex once more for a moment (measured at well under a second with an empty Codex home; MCP servers and large instruction files add to it). The hook has 10 seconds in all.
+- `/resume <id>` is typed key by key, like `/clear`: Herdr waits for a quiet moment and reports the turn and status it typed at. Input that arrives in that instant is caught by the same checks as before, and the handoff then stops; the terminal may already show the created chat, and the notice names the command that opens the original one.
+- If Codex refuses `/resume` (for example because it does not find the chat), the original chat stays on screen, nothing more is typed, and the Goal stays paused there; resume it with `/goal resume`.
+- The route was built against Codex CLI 0.179.0 (`/resume <id>`, `thread/start` of its app-server). `CODEX_CONTEXT_HANDOFF_RESUME=0` turns it off, and Goals then stay as in 0.6.8.
+
+Automated tests replace the creation step and cover the choice of route, the switch, the receipt and the tool gate; the creation step has its own tests against a stand-in app-server. Live checks with Codex CLI 0.179.0 covered two consecutive handoffs (A to B to C) that kept the Goal's objective and remaining budget and the model in Persistent mode.
+
 ## Codex 0.179: a Goal stays, Persistent mode moves (0.6.8)
+
+From 0.7.0 this section describes what happens when the route above does not apply.
 
 Codex 0.179.0 opens every new chat, also the one after `/clear`, without its Goal tools while its model list offers a model with the `persistent` reasoning effort. Only a chat that is resumed or forked keeps them. A Goal paused for a fresh chat could then never be recreated there: 0.6.7 paused it (or held the turn for the pause), the fresh chat had no `create_goal`, and the work stopped.
 

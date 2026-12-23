@@ -90,6 +90,11 @@ CONTROLS = {
 GOAL_STATUSES = {"active", "paused", "blocked", "usage_limited", "budget_limited", "complete"}
 CONSENT = "goal-transfer.json"
 MODELS_CACHE = "models_cache.json"  # Codex's cached model list, in <CODEX_HOME>
+TARGET_BUSY = "another hook of this chat is creating the chat for its Goal"
+TARGET_RETRY = 600.0  # seconds before a chat tries again to have Codex create a chat for its Goal, after a failure
+# What Codex answers to `/resume <id>` when it opens nothing; the original chat then stays on screen.
+RESUME_REFUSED = ("No saved chat found matching", "Failed to resume session", "is unavailable before the session")
+SWITCH_COMMAND = "/clear"  # what this switch process types to leave the original chat (see `switch_command`)
 RESERVE_MODEL = "gpt-reserve"  # never counts as a model that offers the persistent effort (Codex 0.179.0)
 CLOSING = {"end session", "wrap up", "세션 종료", "마무리"}
 DONE = (".received", ".cancelled", ".closed")
@@ -692,6 +697,141 @@ def keep_recovery(keep, session):
     ) if keep[2] else ""
 
 
+def side_step(name):
+    """A module beside this script (`hooks/<name>.py`), loaded by path: this script runs as `__main__`."""
+    path = Path(__file__).resolve().with_name(f"{name}.py")
+    spec = importlib.util.spec_from_file_location(f"codex_context_handoff_{name}", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def target_step():
+    """`hooks/resume_target.py`: has Codex create the clean chat that a Goal continues in."""
+    return side_step("resume_target")
+
+
+def plugin_version():
+    manifest = read_json(Path(__file__).resolve().parent.parent / ".codex-plugin" / "plugin.json") or {}
+    return manifest.get("version") if isinstance(manifest.get("version"), str) else "0"
+
+
+def open_target(payload, root, pid, explicit=False):
+    """A clean chat for this chat's Goal to continue in, as (record, None), or (None, why there is none).
+
+    Codex itself creates it (see `resume_target.create`), on the model, effort, approvals and permissions of this
+    chat's last turn, exactly. It is created before the Goal is asked to pause, so a chat that cannot be created
+    changes nothing here. One that an earlier attempt left unused is used again, but only while it is still the
+    clean chat that was created, for the same settings. A failure is not tried again for TARGET_RETRY, unless
+    the person asked (`explicit`).
+    """
+    session, transcript, cwd = payload["session_id"], payload["transcript_path"], payload["cwd"]
+    folder = root / session
+    if os.environ.get("CODEX_CONTEXT_HANDOFF_RESUME", "1") == "0":
+        return None, "opening a chat for the Goal is turned off (CODEX_CONTEXT_HANDOFF_RESUME=0)"
+    home = codex_home(transcript)
+    if home is None:
+        return None, "this chat's transcript is not in a Codex sessions directory"
+    failed = folder / ".target-failed"
+    try:
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)  # a chat whose first hook this is has none yet
+        lock = os.fdopen(os.open(folder / ".target-lock", os.O_WRONLY | os.O_CREAT, 0o600), "w")
+    except OSError as error:
+        return None, f"this chat's handoff folder cannot be written ({type(error).__name__})"
+    with lock:
+        # Tool calls of one turn run their hooks side by side: only one of them creates the chat, and the
+        # others arm nothing now (they never wait for it: a hook has little time).
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return None, TARGET_BUSY
+        if explicit:
+            failed.unlink(missing_ok=True)
+        try:
+            if time.time() - failed.stat().st_mtime < TARGET_RETRY:
+                return None, failed.read_text(encoding="utf-8").strip() or "an earlier attempt failed"
+        except OSError:
+            pass
+        try:
+            step = target_step()
+        except (OSError, ImportError, SyntaxError, AttributeError) as error:
+            return None, f"the plugin's chat creation step could not be loaded ({type(error).__name__})"
+        options = step.source_options(transcript)
+        if options is None:
+            return None, ("this chat's last turn ran with approvals or permissions that a new chat cannot be "
+                          "given exactly")
+        try:
+            target = step.from_record(read_json(folder / ".target.json") or {})
+            if target is not None and target.options == options:
+                step.check(target, cwd)
+                return step.to_record(target), None
+        except (step.Refused, KeyError, TypeError, ValueError, AttributeError):
+            pass  # used, changed or made for other settings: never opened by a handoff
+        # Written first: a hook that is stopped while Codex creates the chat, or that cannot keep the chat's
+        # id afterwards, must not create another one at the next tool call.
+        try:
+            replace_private(failed, "an earlier attempt to create the chat did not finish\n")
+        except OSError as error:
+            return None, f"this chat's handoff folder cannot be written ({type(error).__name__})"
+        try:
+            # Always the program of the terminal's own Codex process: the chat is made by the Codex that opens it.
+            target = step.create(cwd, options, pid=pid, codex_home=str(home), version=plugin_version())
+            record = step.to_record(target)
+            replace_private(folder / ".target.json", json.dumps(record))
+        except step.Refused as error:
+            why = str(error)
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+            why = f"Codex could not be asked for a new chat, or its id could not be kept ({type(error).__name__})"
+        else:
+            failed.unlink(missing_ok=True)
+            return record, None
+        try:
+            replace_private(failed, why + "\n")
+        except OSError:
+            pass
+        return None, why
+
+
+def goal_route(payload, root, terminal, row, trigger, explicit=False):
+    """How this chat's active Goal may leave it, before anything is armed:
+
+    - ("clear", None): a chat opened by /clear can take it (the transfer of earlier versions);
+    - ("resume", target): a fresh chat could not, so Codex created a clean chat that is opened with Codex's own
+      `/resume <id>`: a resumed chat keeps the Goal tools, and its model, effort and permissions;
+    - ("keep", keep): the Goal stays here (see `goal_keep`); also when no such chat could be created;
+    - ("wait", why): nothing now (the chat changed while the chat was created).
+
+    The resume route needs what a transfer needs (consent, a budget that is not used up) and a Goal that Codex
+    is running; it is never tried when the model list could not be read.
+    """
+    session, transcript = payload["session_id"], payload["transcript_path"]
+    folder = root / session
+    keep = goal_keep(transcript, row, trigger)
+    if not keep:
+        return "clear", None
+    if keep[0] != "fresh" or keep[2]:
+        return "keep", keep
+    if not goal_consent(root):
+        return "keep", (keep[0], keep[1] + (
+            "; with `handoff goal transfer on` the Goal can move to a chat that Codex creates for it"), keep[2])
+    if row["token_budget"] is not None and row["token_budget"] - row["tokens_used"] <= 0:
+        return "keep", keep
+    info, why = check_chat(payload, terminal)
+    if not info:
+        return "wait", why
+    target, why = open_target(payload, root, info["foreground"]["pid"], explicit)
+    if not target and why == TARGET_BUSY:
+        return "wait", why
+    if not target:
+        return "keep", (keep[0], f"{keep[1]}, and no chat could be created for it to continue in ({why})", keep[2])
+    # Creating the chat took a moment: nothing is armed unless this chat is still as it was checked.
+    status, now = goal_state(transcript, session)
+    if (folder / ".off").exists() or pending(folder) or not goal_consent(root) or status != "row" \
+            or now["status"] != "active" or now["goal_id"] != row["goal_id"]:
+        return "wait", "this chat changed while a chat was created for its Goal"
+    return "resume", target
+
+
 def keep_notice(folder, keep, session):
     """Say once per chat and reason why its Goal stays here; nothing is latched, so a later turn may transfer."""
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -1149,7 +1289,8 @@ def goal_paused_line(state):
     return (
         f"The Goal of chat {state.parent.name} was paused for this handoff and stays paused; resume it with "
         "/goal in that chat to continue there."
-    )
+    ) + (f" If the terminal shows another chat, open that chat with `/resume {state.parent.name}` first."
+         if switch_target(read_json(state) or {}) else "")
 
 
 def consent_revoked(state):
@@ -1501,15 +1642,83 @@ def new_gate(state, record):
     return budget
 
 
+def settings_gate(payload, root, session, turn, transcript, wait=3.0):
+    """PreToolUse in a chat that Codex created for a handoff: no tool runs, a Goal tool included, until the
+    turn's own record shows the original chat's model, effort, approvals and permissions, exactly.
+
+    The receipt could only check what the chat was created with; Codex writes a turn's record a moment after
+    its prompt hook. A turn that runs with anything else gets no tool at all and the Goal is not recreated:
+    wider permissions must not do the original chat's work. A person's own prompt ends the check (the chat is
+    theirs from then on). Returns the denial, or None once the turn is proven.
+    """
+    folder = root / session
+    path = folder / ".settings-check"
+    if not path.is_file():
+        return None
+    check = read_json(path)
+    target = check.get("target") if check else None
+    if not isinstance(target, dict):
+        return deny("Codex Context Handoff: this chat's handoff record cannot be read, so its settings cannot be "
+                    "checked. No tool call is run. End the turn and tell the user.")
+    deadline = time.monotonic() + wait
+    while True:
+        problem = target_settings_problem(target, transcript, turn)
+        if problem != UNRECORDED or time.monotonic() >= deadline:
+            break
+        time.sleep(POLL)
+    if problem is None:
+        new_private_file(folder / ".settings-kept", f"{turn}\n")
+        path.unlink(missing_ok=True)
+        return None
+    if problem == UNRECORDED:
+        return deny("Codex Context Handoff: this turn's settings are not recorded yet, so they could not be "
+                    "compared with the original chat's. This tool call was not run; make the same call again.")
+    # Not the original chat's settings: nothing runs here, and the Goal is not asked for any more.
+    restore, expected = pending_restore(folder)
+    if restore is not None:
+        new_private_file(folder / ".goal-mismatch", "the chat's settings differ from the original chat's\n")
+        restore.unlink(missing_ok=True)
+    source = check.get("source") if ID.fullmatch(check.get("source") or "") else None
+    return deny(
+        f"Codex Context Handoff: {problem[0].upper()}{problem[1:]}, so no tool call is run in this turn and the "
+        "transferred Goal must not be created here. End the turn now and tell the user: "
+        + (f"the Goal of chat {source} stays paused; open it with `/resume {source}` and submit `/goal resume` "
+           "to continue there, " if source else "")
+        + "or set this chat's model, reasoning effort and permissions as the original chat's and ask again."
+    )
+
+
+def end_settings_check(payload, root, terminal, judges=None):
+    """A person's own prompt in the created chat ends its settings check: what runs from then on is theirs.
+    A verified worker message and a `handoff` control leave it in place."""
+    session = payload.get("session_id") or ""
+    if not ID.fullmatch(session):
+        return
+    path = root / session / ".settings-check"
+    if not path.is_file() or is_control(payload) or received_worker_message(payload, root, terminal, judges):
+        return
+    check = read_json(path) or {}
+    if payload.get("turn_id") == check.get("turn"):
+        return  # the receiving turn itself
+    path.unlink(missing_ok=True)
+
+
 def gate_hook(payload, root, terminal):
     """PreToolUse: arm a handoff at a tool boundary and hold the turn to it until the turn ends.
 
-    A chat with an active Goal arms a Goal transfer (consent needed), unless a fresh chat could not take
-    the Goal (`goal_keep`): then nothing is armed or held. A chat with no Goal arms an ordinary handoff
+    A chat with an active Goal arms a Goal transfer (consent needed): to a chat opened by /clear, or, when
+    such a chat could not take the Goal, to one that Codex creates first and resumes (`goal_route`). When
+    neither is possible nothing is armed or held (`goal_keep`). A chat with no Goal arms an ordinary handoff
     (no consent, no Goal tool). A chat whose Goal is not active is left to Stop.
+
+    In a chat that Codex created for a handoff, every tool waits for `settings_gate` first.
     """
     session, turn = ids(payload)
     transcript = payload.get("transcript_path")
+    if session and turn and transcript:
+        held = settings_gate(payload, root, session, turn, transcript)  # also in a chat with handoff off
+        if held:
+            return held
     if not session or not transcript or not payload.get("cwd") or disabled(root, session, turn):
         return {}
     folder, state = root / session, store_for(root, session, turn)
@@ -1547,16 +1756,20 @@ def gate_hook(payload, root, terminal):
     else:
         if transfer_blocked(folder, used):
             return shown
-        keep = goal_keep(transcript, row, latest.get("trigger"))
-        if keep:
+        route, how = goal_route(payload, root, terminal, row, latest.get("trigger"))
+        if route == "keep":
             # Never held: the tool call runs, the Goal is not touched, and the chat is told once why.
-            return with_notice(shown, keep_notice(folder, keep, session) if check_chat(payload, terminal)[0] else None)
+            return with_notice(shown, keep_notice(folder, how, session) if check_chat(payload, terminal)[0] else None)
+        if route == "wait":
+            return shown
         consent = goal_consent(root)
         if not consent or (
             row["token_budget"] is not None and row["token_budget"] - row["tokens_used"] <= 0
         ):
             return shown  # the Stop hook reports a missing consent and exhausted budgets once
         goal = {"mode": "transfer", "since": consent["since"], "arm": row}
+        if route == "resume":
+            goal["target"] = how
     info, _ = check_chat(payload, terminal)
     if not info or (goal and not goal_consent(root)):
         return shown
@@ -1887,8 +2100,10 @@ def arm_now(payload, root, terminal, prompt=None):
     if status == "row" and row["status"] != "active":
         goal = {"mode": "left", "arm": row}  # paused before this request: never recreated
     elif status == "row":
-        keep = goal_keep(transcript, row, (recent_turn(transcript) or {}).get("trigger"))
-        if keep:
+        route, keep = goal_route(payload, root, terminal, row, (recent_turn(transcript) or {}).get("trigger"), True)
+        if route == "wait":
+            return None, keep
+        if route == "keep":
             return None, (
                 f"this chat's active Goal cannot move to a fresh chat: {keep[1]}. The Goal was not changed and "
                 "stays in this chat, where Codex auto-compaction handles context; a chat hands off without its "
@@ -1901,6 +2116,8 @@ def arm_now(payload, root, terminal, prompt=None):
             return None, "the active Goal's token budget is exhausted"
         (folder / ".goal-requested").unlink(missing_ok=True)  # an explicit request is a new attempt
         goal = {"mode": "transfer", "since": consent["since"], "arm": row}
+        if route == "resume":
+            goal["target"] = keep
     record = arm_record(payload, root, terminal, info, goal, "manual", usage_percent(last_usage(transcript)), prompt)
     if not record:
         return None, "this turn already has a handoff"
@@ -2046,10 +2263,12 @@ def stop_hook(payload, root, terminal):
     elif status == "row":
         if transfer_blocked(folder, used):
             return {}  # a failed transfer, one in progress, or one put off until more context is used
-        keep = goal_keep(transcript, row, latest.get("trigger"))
-        if keep:
-            notice = keep_notice(folder, keep, session)
+        route, how = goal_route(payload, root, terminal, row, latest.get("trigger"))
+        if route == "keep":
+            notice = keep_notice(folder, how, session)
             return {"systemMessage": notice} if notice else {}
+        if route == "wait":
+            return {}
         consent = goal_consent(root)
         if not consent:
             # A separate marker: turning transfer on later lets this chat try once.
@@ -2059,6 +2278,8 @@ def stop_hook(payload, root, terminal):
         if row["token_budget"] is not None and row["token_budget"] - row["tokens_used"] <= 0:
             return goal_wait(folder, "the active Goal's token budget is exhausted")
         goal = {"mode": "transfer", "since": consent["since"], "arm": row}
+        if route == "resume":
+            goal["target"] = how
     record = arm_record(payload, root, terminal, info, goal, "stop", used)
     if not record:
         return {}
@@ -3030,6 +3251,24 @@ def source_moved(record, cache, state=None):
     return cache["moved"]
 
 
+def switch_target(record):
+    """The chat Codex created for this handoff's Goal (`goal_route`), or None for a handoff that types /clear."""
+    target = (record.get("goal") or {}).get("target")
+    return target if isinstance(target, dict) and isinstance(target.get("id"), str) and ID.fullmatch(
+        target["id"]) and isinstance(target.get("path"), str) else None
+
+
+def switch_command(record):
+    """What the switch types to leave the original chat: `/clear`, or Codex's `/resume <id>` of the created chat."""
+    target = switch_target(record)
+    return target_step().resume_command(target["id"]) if target else "/clear"
+
+
+def worded(record, text):
+    """A failure's text for the person: the switch's own messages say /clear for the command it typed."""
+    return text.replace("/clear", "/resume") if switch_target(record) else text
+
+
 def fresh_rollouts(record, state, since):
     """(session, path) of the chats in this worktree created since `since` (just before /clear, epoch
     seconds) other than the source: the fresh chat writes its rollout once its first turn starts. A chat
@@ -3040,6 +3279,9 @@ def fresh_rollouts(record, state, since):
     first = time.strftime("rollout-%Y-%m-%dT%H-%M-%S", time.localtime(since - 1.0))
     days = {time.strftime("%Y/%m/%d", time.localtime(t)) for t in (since - 1.0, time.time())}
     found = []
+    target = switch_target(record)
+    if target and os.path.isfile(target["path"]):
+        found.append((target["id"], Path(target["path"])))  # created before /resume: not found by its time
     for day in sorted(days):
         for path in (folder / day).glob("rollout-*.jsonl"):
             try:
@@ -3050,7 +3292,7 @@ def fresh_rollouts(record, state, since):
                 session = meta.get("id")
                 if not isinstance(session, str) or not ID.fullmatch(session) or session == record["session"]:
                     continue
-                if not same_cwd(meta.get("cwd"), record["cwd"]):
+                if not same_cwd(meta.get("cwd"), record["cwd"]) or (target and session == target["id"]):
                     continue
                 try:
                     if (state.parent.parent / session / ".prompt-hook").read_text(encoding="utf-8").strip() != str(record["pid"]):
@@ -3090,7 +3332,7 @@ def draft_above_footer(screen, old_screen):
         if not line.startswith("›") or line in old:
             continue
         text = line[1:].strip()
-        if text and line.rstrip() != PLACEHOLDER and not text.startswith("<hc") and not "/clear".startswith(text):
+        if text and line.rstrip() != PLACEHOLDER and not text.startswith("<hc") and not SWITCH_COMMAND.startswith(text):
             return True
     return False
 
@@ -3147,11 +3389,14 @@ def fresh_chat_problem(view, state, record, old_screen, cleared_turn, echo, cach
     if status in {"blocked", "error"}:
         return f"The fresh chat reported {status}"
     shown = prompt_state(screen, old_screen, history_ok)
+    if screen is not None and switch_target(record) and any(
+            line.strip().lstrip("■•⚠ ").startswith(RESUME_REFUSED) for line in screen.splitlines()[-12:]):
+        return "Codex did not open the chat created for this handoff"
     if echo:
         # Until Codex redraws, only the old chat, the typed /clear itself, or the blank frame
         # /clear draws before the fresh chat may show.
         draft = composer_text(screen) if screen is not None else None
-        if shown in {"old screen", "blank"} or (draft and "/clear".startswith(draft)):
+        if shown in {"old screen", "blank"} or (draft and SWITCH_COMMAND.startswith(draft)):
             return None
         if status in {"idle", "done", "working"} and (
                 shown == "unreadable" or (shown == "no prompt in the footer" and header_only(screen))):
@@ -3218,7 +3463,7 @@ def header_only(screen):
     no `›` line, not even a bare one that a draft may continue beneath, but the typed /clear or a Herdr message."""
     typed = [line.strip()[1:].strip() for line in screen.splitlines() if line.strip().startswith("›")]
     return not any(CHOICE.search(line) for line in screen.splitlines()) and all(
-        text and ("/clear".startswith(text) or text.startswith("<hc")) for text in typed)
+        text and (SWITCH_COMMAND.startswith(text) or text.startswith("<hc")) for text in typed)
 
 
 def steady(view, before, cleared_turn):
@@ -3775,8 +4020,14 @@ def close_unless_received(state, text):
 
 
 def switch_chat(state):
+    global SWITCH_COMMAND
     record = json.loads(state.read_text(encoding="utf-8"))
     terminal = record["terminal"]
+    try:
+        SWITCH_COMMAND = switch_command(record)
+    except Exception as error:  # the step's own refusal, or the step missing: nothing was typed
+        log(f"the chat created for this handoff cannot be opened ({type(error).__name__}: {error})")
+        SWITCH_COMMAND = None
     lock_path = state.parent.parent / f"{terminal}.lock"
     fd = os.open(lock_path, os.O_WRONLY | os.O_CREAT, 0o600)
     failure, delivered = None, False
@@ -3794,6 +4045,8 @@ def switch_chat(state):
                 return
             if guard_busy(state, record):
                 raise RuntimeError(f"Another pending handoff holds terminal {terminal}; this one was not switched.")
+            if SWITCH_COMMAND is None:
+                raise RuntimeError("The chat created for this handoff cannot be opened; nothing was typed.")
             switch_locked(record, state)
             delivered = True
         except BaseException as error:
@@ -3804,7 +4057,7 @@ def switch_chat(state):
             # guard yet), so it changes nothing unless the guard names another pending handoff; every other failure
             # closes this handoff unless it was received.
             delivered = False if contended and not guard_busy(state, record) else close_unless_received(
-                state, f"{error}\n{goal_paused_line(state)}")
+                state, worded(record, f"{error}\n{goal_paused_line(state)}"))
             error.handoff_handled = True
             if delivered:
                 log(f"Continuation received by {state.with_suffix('.received').read_text(encoding='utf-8').strip()} "
@@ -3853,7 +4106,7 @@ def report_failure(state, record, error):
         held = held_count(state)
         cancelled = state.with_suffix(".cancelled").exists() or (state.parent / ".off").exists()
         text = (
-            f"Context handoff did not complete: {error} ({ledger_summary(state)}). The handoff note is "
+            f"Context handoff did not complete: {worded(record, str(error))} ({ledger_summary(state)}). The handoff note is "
             f"{state.with_suffix('.md')}" + (f"; it holds {held} worker message(s) that never reached a chat" if held else "")
             + ". Check the terminal; if the work should continue, read the note in a fresh chat."
             + (f" {goal_paused_line(state)}" if goal_paused_line(state) else "")
@@ -4079,6 +4332,15 @@ def pre_clear(record, state, context):
     hold_for_cancel(record, state, screen, grace(), turn, held_base)
     if old_chat_turns(record, state)[0] not in {"same", "held"}:
         raise RuntimeError("A new turn started before /clear.")
+    target = switch_target(record)
+    if target:
+        # The chat Codex created when this handoff was armed: opened only while it is still that clean chat.
+        step = target_step()
+        try:
+            step.check(step.from_record(target), record["cwd"])
+        except (step.Refused, KeyError, TypeError, ValueError) as error:
+            raise RuntimeError(f"Stopped before /clear: the chat created for this handoff is no longer the clean "
+                               f"chat that was created ({error}).") from None
     # Final recheck immediately before /clear; its screen (status lines possibly redrawn) is the old chat's from here.
     screen = hold_for_cancel(record, state, screen, 0, turn, held_base)
     why = quiet_source(record, state, screen_identity(screen), turn)
@@ -4089,18 +4351,34 @@ def pre_clear(record, state, context):
         raise RuntimeError(f"Stopped before /clear: {why}.")
     set_stage(state, "grace-held")
     intent = time.time()
-    set_phase(state, "clearing", clear={"intent_at": intent, "turn": turn})
+    set_phase(state, "clearing", clear={"intent_at": intent, "turn": turn, "command": SWITCH_COMMAND})
+    if target:
+        # The ledger was written and the created chat read since the last check: the original chat is read once
+        # more right before the command: the same process and Herdr turn at done or idle, the held screen with
+        # an empty prompt, no input, the guard, consent and Goal unchanged. Nothing is typed otherwise.
+        why = quiet_source(record, state, screen_identity(screen), turn)
+        if why:
+            set_phase(state, "pre-clear")
+            if why == INCOMPLETE:
+                raise Retryable(f"Stopped before /clear: {why}.", "pre-clear")
+            raise RuntimeError(f"Stopped before /clear: {why}.")
+    # Typed key by key, so that Herdr waits for a quiet moment and reports the turn and status it typed at
+    # (its `send` cannot require `done`). Herdr refuses the whole command, before any key, if it knows one not.
+    keys = ["space" if key == " " else key for key in SWITCH_COMMAND]
     try:
-        cleared = hc("keys", "--json", terminal, "/", "c", "l", "e", "a", "r", "enter")
+        cleared = hc("keys", "--json", terminal, *keys, "enter")
     except (subprocess.SubprocessError, ValueError, OSError) as error:
         cleared = reconcile_clear(record, screen, turn, f"{type(error).__name__}: {error}")
-    log(f"/clear sent: {json.dumps(cleared)}")
+    log(f"{SWITCH_COMMAND.split()[0]} sent: {json.dumps(cleared)}")
     # hc keys waits for a quiet moment first; the chat must still be the one just checked.
     if cleared.get("turn") != turn or cleared.get("status") not in {"done", "idle"}:
         raise RuntimeError(f"The terminal changed while /clear was typed ({json.dumps(cleared)}).")
     typed = time.time()
-    set_phase(state, "cleared", clear={"intent_at": intent, "typed_at": typed, "turn": turn, "result": cleared})
+    set_phase(state, "cleared", clear={"intent_at": intent, "typed_at": typed, "turn": turn, "result": cleared,
+                                       "command": SWITCH_COMMAND})
     set_stage(state, "cleared")
+    if target:
+        (state.parent / ".target.json").unlink(missing_ok=True)  # opened: never offered to another handoff
     context.update(old_screen=screen, cleared_turn=turn, typed_at=typed)
 
 
@@ -4231,7 +4509,9 @@ def post_clear(record, state, context):
         return f"No fresh, empty prompt after /clear ({shown})"
 
     checked = view
-    view = keep_model(record, state, view, unsafe, history_ok, held_base, fresh_turns(record, state, since))
+    if not switch_target(record):
+        # A chat created for the handoff already runs the original's model and effort; the receipt checks it.
+        view = keep_model(record, state, view, unsafe, history_ok, held_base, fresh_turns(record, state, since))
     if view is not checked:
         # The model step took seconds: the same check as before it, on a new read, right before the continuation.
         stepped, view = view, ready_view(record)
@@ -4372,6 +4652,16 @@ def mark_takeover(payload, root, terminal):
             f"prompt. To continue in that mode, type `{command}` yourself, then ask this chat to read the handoff "
             f"note at {state.with_suffix('.md')}." + (f" {goal}" if goal else "")
         )
+    target = None if legacy else switch_target(record)
+    if target and f"/resume {target['id']}" in prompt:
+        # The same for the command that opens the created chat: it ran as a prompt here, so nothing was opened.
+        new_private_file(state.with_suffix(".cancelled"), (
+            f"the /resume command arrived as a prompt in chat {chat if ID.fullmatch(chat) else 'unknown'}\n{goal}"
+        ))
+        return None, (
+            "Context handoff stopped: its /resume command arrived mixed with other text, so it was not run as a "
+            f"prompt. The handoff note is {state.with_suffix('.md')}." + (f" {goal}" if goal else "")
+        )
     new_private_file(state.with_suffix(".cancelled"), (
         f"a prompt was submitted in chat {chat if ID.fullmatch(chat) else 'unknown'} before the continuation\n{goal}"
     ))
@@ -4382,6 +4672,30 @@ def mark_takeover(payload, root, terminal):
         + (f" It holds {held} worker message(s) that never reached a chat: {state.with_suffix('.md')}." if held else "")
         + (f" {goal}" if goal else "")
     ), None
+
+
+UNRECORDED = "Codex has not recorded this turn's settings yet"
+
+
+def target_settings_problem(target, transcript, turn=None):
+    """Why the created chat does not run as the original chat ran its last turn (model, effort, approvals and
+    permissions, exactly), or None. With `turn`, that turn's own record decides, and UNRECORDED says Codex has
+    not written it yet; without, the chat's latest record does (the one it was created with, until a turn
+    starts)."""
+    try:
+        step = target_step()
+        wanted = step.from_record(target).options
+        found = [item for kind, item in transcript_rows(transcript, os.path.getsize(transcript), (b'"turn_context"',))
+                 if kind == "turn_context" and (turn is None or item.get("turn_id") == turn)]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, ImportError):
+        return "the settings of the chat created for it could not be read"
+    if not found:
+        return UNRECORDED if turn is not None else "the chat created for it has no saved settings"
+    got = step.options_of(found[-1])
+    if got == wanted:
+        return None
+    return "the chat created for it does not run with the original chat's " + (
+        ", ".join(name for name in wanted._fields if got is None or getattr(got, name) != getattr(wanted, name)))
 
 
 def prompt_hook(payload, root, terminal):
@@ -4423,6 +4737,24 @@ def prompt_hook(payload, root, terminal):
     destination_turn = payload.get("turn_id") or ""
     if not ID.fullmatch(destination) or not ID.fullmatch(destination_turn):
         return {"decision": "block", "reason": "Could not confirm the destination chat and turn."}
+    target = None if legacy else switch_target(record)
+    if target:
+        # The screen cannot tell the created chat from another empty one: only this chat's own id can. Anything
+        # else stops the handoff here, before a model sees the continuation.
+        wrong = None
+        if destination != target["id"]:
+            wrong = f"it arrived in chat {destination}, not in the chat created for it ({target['id']})"
+        elif payload.get("model") != target.get("model"):
+            wrong = (f"the chat created for it runs {payload.get('model') or 'an unknown model'}, not "
+                     f"{target.get('model')} as the original chat did")
+        else:
+            # Codex writes the receiving turn's own record a moment after this hook; the chat's first tool call
+            # waits for it (`settings_gate`). What the chat holds now must already be what it was created with.
+            wrong = target_settings_problem(target, payload.get("transcript_path"))
+        if wrong:
+            new_private_file(state.with_suffix(".cancelled"), f"the continuation was not run: {wrong}\n"
+                             + goal_paused_line(state))
+            return {"decision": "block", "reason": f"This handoff was not run: {wrong}. {goal_paused_line(state)}" + manual}
     transfer = None
     if state.with_suffix(".goal.json").is_file():
         if consent_revoked(state):
@@ -4453,6 +4785,9 @@ def prompt_hook(payload, root, terminal):
             # The receiving chat's records exist before the receipt says it arrived.
             try:
                 destination_files(state, folder, source, turn, transfer)
+                if target:
+                    new_private_file(folder / ".settings-check", json.dumps(
+                        {"target": target, "turn": destination_turn, "source": source, "state": str(state)}))
             except (OSError, ValueError, KeyError, TypeError) as error:
                 return {"decision": "block", "reason": (
                     f"This chat's restore records could not be written ({type(error).__name__}: {error}), so the "
@@ -4753,6 +5088,37 @@ def goal_arrival(state, chat, transcript):
     return "restored" if status == "row" and recreated(row, expected) else "pending"
 
 
+def check_settings(record, state, chat, turn, transcript, wait=5.0):
+    """After the receipt in a chat that Codex created for the handoff: does its receiving turn run on the
+    original chat's model, effort, approvals and permissions? The prompt hook blocks a turn whose record says
+    otherwise; when Codex had not written the record yet, it is read here, and a difference is said plainly
+    (the turn is already running, so nothing can be undone)."""
+    target = switch_target(record)
+    if not target:
+        return
+    deadline = time.monotonic() + wait
+    while True:
+        try:
+            seen = any(kind == "turn_context" and item.get("turn_id") == turn for kind, item in transcript_rows(
+                transcript, os.path.getsize(transcript), (b'"turn_context"',)))
+        except (OSError, ValueError):
+            seen = False
+        if seen or time.monotonic() >= deadline:
+            break
+        time.sleep(POLL)
+    problem = target_settings_problem(target, transcript, turn) if seen else UNRECORDED
+    if not problem:
+        set_stage(state, "settings-kept", chat=chat)
+        log("settings check: the receiving turn runs as the original chat's last turn did")
+        return
+    set_stage(state, "settings-unconfirmed", chat=chat, why=problem)
+    log(f"settings check: {problem}")
+    replace_private(state.parent.parent / chat / ".start-notice", (
+        f"Context handoff: this chat received the handoff, but {problem}. Check the model, reasoning effort and "
+        "permissions of this chat before the work goes on."
+    ))
+
+
 def check_start(record, state):
     """After the receipt, with the guard and lock released: did the receiving chat start to work? Watches for at most
     START_WAIT and leaves a chat that is still working alone. Only a receiving turn that finished with exactly the
@@ -4764,6 +5130,7 @@ def check_start(record, state):
     if not chat or not turn or not transcript or not os.path.isfile(transcript) or is_legacy(state):
         log("start check: skipped (no record of the receiving turn)")
         return
+    check_settings(record, state, chat, turn, transcript)
     sent = (read_ledger(state)["sends"] or [{}])[-1].get("turn")
     watch = TurnWatch(transcript, turn, continuation(record, state))
     deadline = time.monotonic() + START_WAIT
@@ -5341,6 +5708,7 @@ def main():
         restore = cancel_restore(payload, root, terminal, judges)
         if restore:
             notice = f"{notice} {restore}" if notice else restore
+        end_settings_check(payload, root, terminal, judges)
         unconfirmed = end_restoration_wait(payload, root, terminal, judges)
         if unconfirmed:
             notice = f"{notice} {unconfirmed}" if notice else unconfirmed
