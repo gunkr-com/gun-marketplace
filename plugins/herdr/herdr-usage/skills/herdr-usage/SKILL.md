@@ -40,7 +40,7 @@ The first snapshot is collected when Herdr draws the bar, so `status.mjs` may sa
 node <root>/status.mjs          # add --json for machine-readable output
 ```
 
-It reports the display language, which parts are installed, which statusLines are wrapped, the shown layout and each source's state (`ok`, `unavailable`, `connect_needed`, `error`). It prints no usage numbers or settings content, and exits 1 when herdr-usage is not installed. For a mod error, run `herdr-app check <Herdr home>/mods/gun-usage-bar` and `herdr-app status`.
+It reports the display language, which parts are installed, which statusLines are wrapped, the shown layout and each source's state (`ok`, `unavailable`, `connect_needed`, `error`, or `retrying` after a temporary Antigravity failure that is read again within a minute). It prints no usage numbers or settings content, and exits 1 when herdr-usage is not installed. For a mod error, run `herdr-app check <Herdr home>/mods/gun-usage-bar` and `herdr-app status`.
 
 ## Uninstall
 
