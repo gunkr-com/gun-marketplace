@@ -3598,6 +3598,8 @@ def await_fresh_chat(record, state, old_screen, cleared_turn, cache, rebased=Fal
         startup = startup and elapsed < STARTUP_GRACE and not fresh
         problem = fresh_chat_problem(view, state, record, old_screen, cleared_turn, echo, cache, history_ok, startup,
                                      since, deadline)
+        if stars and not problem and cache.get("stars_over"):
+            problem = STARS_BACK  # this chat's stars ended and it settled: these are another new chat's
         if not problem and not fresh and (unseen or view[0] != "working") and prompt_state(
                 view[3], old_screen, history_ok) == "no prompt in the footer":
             if unseen and not following(view, unseen, cleared_turn):
@@ -3658,6 +3660,7 @@ def await_fresh_chat(record, state, old_screen, cleared_turn, cache, rebased=Fal
             elif now - settled[1] >= SETTLE:
                 log(f"+{elapsed:.1f}s after /clear: fresh chat settled at an empty, idle prompt")
                 cache["settled"] = view
+                cache["stars_over"] = "stars_at" in cache
                 return view[1:]
         else:
             settled = None

@@ -2110,6 +2110,20 @@ class ComposerStarsTests(FreshComposerTextTests):
         with self.before_the_continuation((0.1, self.empty())):
             self.assert_final("new chat's animated empty prompt appeared just before the continuation")
 
+    def test_stars_that_come_back_while_a_passing_frame_settles_again_are_another_chat(self):
+        original, seen = handoff.ready_view, []
+        def ready(record):
+            if not seen:
+                seen.append(1)
+                self.term.set(screen=self.PULLED)
+                self.clock.at(0.3, self.empty())
+                for seconds, action in self.stars(0.8, 4.0):
+                    self.clock.at(seconds, action)
+            return original(record)
+        self.fresh_then(*self.stars(1.4, 5.0))
+        with patch.object(handoff, "ready_view", side_effect=ready):
+            self.assert_final("new chat's animated empty prompt appeared")
+
     def test_only_the_whole_placeholder_among_stars_is_cleaned(self):
         for rows in STAR_ROWS:
             self.assertEqual(handoff.without_stars(starry(rows)), FRESH)
