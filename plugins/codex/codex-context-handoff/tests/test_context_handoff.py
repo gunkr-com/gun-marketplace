@@ -2571,7 +2571,7 @@ class LauncherTests(unittest.TestCase):
         for folder in (project, project / "sub"):
             self.assertEqual(self.goal_launch(home, folder),
                              (["resume", BYPASS, "--no-daemon", self.CHAT], 1, ""))
-        # cx: the full-access flag given by hand is kept once, where resume reads it.
+        # The full-access flag given by hand is kept once, where resume reads it.
         self.assertEqual(self.goal_launch(home, project, BYPASS)[0], ["resume", "--no-daemon", self.CHAT, BYPASS])
         self.assertEqual(self.goal_launch(home, project, "--no-daemon")[0],
                          ["resume", BYPASS, self.CHAT, "--no-daemon"])
