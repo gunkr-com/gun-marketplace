@@ -24,6 +24,7 @@ TERMINAL = re.compile(r"t[0-9a-z]+\Z")
 RESUME = re.compile(r"Codex Context Handoff: ([\w-]+) ([\w-]+) ([0-9a-f]{24})(?![0-9a-f])")
 COMPOSER = re.compile(r"^›(?:\s+Ask Codex to do anything)?\s*$")
 PLACEHOLDER = "› Ask Codex to do anything"
+STARS = frozenset("⠁⠂⠄⡀⠈⠐⠠⢀")  # the one-dot cells Codex 0.180 animates around the placeholder of a new chat
 FOOTER = 4  # the prompt sits within the last 4 lines: prompt, blank, two status lines
 WRAPPED_FOOTER = 8  # with the placeholder shown, a narrow terminal may wrap the status lines
 DIALOG = ("›", "•", "╭", "│", "╰", "┌", "└", "esc to cancel")  # lines that are never part of the status
@@ -67,6 +68,12 @@ REDRAW_WAIT = 2.0  # seconds such a frame at the fresh, empty prompt may last be
 MAX_REDRAWS = 2  # such frames waited out per handoff, all within the wait's own limit; the next one is final
 START_WAIT = 60.0  # after the receipt: how long the switch watches for the first sign of work in the receiving chat
 RESTART_WAIT = 30.0  # the same after its one start prompt, which the prompt hook accepts only this long
+# Seconds the stars around a new chat's placeholder may last, from the first one seen, settling included (0.180.0: about
+# 10 s in Herdr, 15 s in a plain terminal). The startup wait's limit is never shorter than this once they show.
+STARS_WAIT = 30.0
+# Seconds stars that a draft could look like may go without proof (stars_proven): up to 1.9 s measured at 30 columns.
+UNPROVEN_WAIT = 4.0
+STARS_BACK = "A new chat's animated empty prompt appeared"
 TEXT_TRACE = 3.0  # seconds a switch that stopped at such text logs whether it stays (never what it says)
 SETTLE = 2.0  # seconds the fresh chat must stay idle with an empty prompt before the continuation
 # Submitted as the whole prompt, this reaches the model and arms a handoff (and a Goal transfer) right away.
@@ -2728,6 +2735,43 @@ def screen_identity(screen):
     return tuple(line.rstrip() for line in lines[:footer_index(lines) + 1])
 
 
+def without_stars(screen):
+    """The screen without the stars Codex 0.180 (`tui.effects.starfield`) draws in a new chat's empty composer; the
+    same object when there are none.
+
+    They appear only around the placeholder, in blank cells of its line and of the lines right above and beneath it,
+    and end for good at the first key or after some seconds. So only that exact shape is cleaned: the placeholder
+    whole, and nothing but stars and blanks beside it. Any other draft replaces the placeholder and stays text; one of
+    the placeholder's own words and such characters is told apart by stars_proven. Used only to wait for the stars to
+    end: nothing is sent while they show."""
+    if screen is None or not STARS.intersection(screen):
+        return screen
+    lines = screen.rstrip().splitlines()
+    first = max(len(lines) - 1 - WRAPPED_FOOTER, 0)
+    index = next((i for i in range(len(lines) - 1, first - 1, -1) if lines[i].startswith("›")), None)
+    if index is None:
+        return screen
+    prompt, end = lines[index], len(PLACEHOLDER)
+    blank = lambda text: STARS.issuperset(text.replace(" ", ""))
+    if prompt[2:end] != PLACEHOLDER[2:] or not blank(prompt[1:2]) or not blank(prompt[end:]):
+        return screen
+    cleaned = list(lines)
+    cleaned[index] = PLACEHOLDER
+    for near in (index - 1, index + 1):
+        if 0 <= near < len(lines) and blank(lines[near]):
+            cleaned[near] = ""
+    return screen if cleaned == [line.rstrip() for line in lines] else "\n".join(cleaned)
+
+
+def stars_proven(screen):
+    """Whether a screen without_stars() cleans shows a star where no draft can put one: between the `›` and the
+    placeholder, or in the blank line above it. From about 60 columns on every measured frame does."""
+    lines = screen.rstrip().splitlines()
+    index = max(i for i, line in enumerate(lines) if line.startswith("›"))
+    above = lines[index - 1].replace(" ", "") if index else ""
+    return lines[index][1:2] in STARS or (above != "" and STARS.issuperset(above))
+
+
 def wrapped_status(beneath):
     """Whether the lines beneath the placeholder are one blank line and then only status lines."""
     return (
@@ -2755,6 +2799,9 @@ def text_shape(screen):
     """The kind of text composer_text() sees (or where the placeholder went), for the log: always one of these fixed phrases, never the text."""
     if screen is None:
         return None
+    if without_stars(screen) is not screen:
+        return "the placeholder among Codex's composer stars" if stars_proven(screen) else \
+            "the placeholder with what may be composer stars or a draft"
     found = footer_prompt(screen)
     if found is None:
         shown = any(line.rstrip() == PLACEHOLDER for line in screen.splitlines())
@@ -3388,6 +3435,10 @@ def fresh_chat_problem(view, state, record, old_screen, cleared_turn, echo, cach
         return "The fresh chat ran something besides its startup"
     if status in {"blocked", "error"}:
         return f"The fresh chat reported {status}"
+    if without_stars(screen) is not screen:
+        # Only the wait after /clear lets the stars pass, and it hands over the screen without them. Anywhere later
+        # they mean another new chat, or that the settled one is not at rest.
+        return STARS_BACK
     shown = prompt_state(screen, old_screen, history_ok)
     if screen is not None and switch_target(record) and any(
             line.strip().lstrip("■•⚠ ").startswith(RESUME_REFUSED) for line in screen.splitlines()[-12:]):
@@ -3500,6 +3551,11 @@ def await_fresh_chat(record, state, old_screen, cleared_turn, cache, rebased=Fal
     wait that `began` then. Such a frame never adds time or attempts: once one was waited out, a wait that runs
     out is final.
 
+    The stars Codex draws in a new chat's empty composer (without_stars) are waited out: every check sees the screen
+    without them, but the chat settles only from the first view after them, and a wait that ends among them is final. Stars a draft
+    could look like count only once proven ones follow (the first key ends them for good, so a draft is never followed
+    by any); an empty prompt right after them is an erased draft.
+
     `rebased`: a later attempt in the same fresh chat (after a held worker message or a continuation
     that provably never arrived); the Herdr turn was re-read and there is no redraw echo any more.
     """
@@ -3515,6 +3571,7 @@ def await_fresh_chat(record, state, old_screen, cleared_turn, cache, rebased=Fal
     settled = shown = None
     # A wait that starts from a settled view starts inside its redraw: only that very prompt may come back.
     redraw = {"at": time.monotonic(), "view": frame, "lines": passing_lines(frame[3], before[3])} if frame else None
+    unproven = None  # since when only stars that may be a draft show
     unseen = None  # the first idle frame after /clear that showed no prompt yet
     echo = not rebased  # until Codex has redrawn: closed after CLEAR_ECHO or at the first fresh prompt
     startup = not rebased  # until the first fresh prompt, at most STARTUP_GRACE
@@ -3522,7 +3579,16 @@ def await_fresh_chat(record, state, old_screen, cleared_turn, cache, rebased=Fal
         now = time.monotonic()
         elapsed = now - start
         view = look(record)
-        summary = describe(view, old_screen, history_ok)
+        stars = view is not None and without_stars(view[3]) is not view[3]
+        among = ""
+        if stars:
+            if stars_proven(view[3]):
+                unproven, among = None, ", among composer stars"
+                limit = max(limit, cache.setdefault("stars_at", now) - start + STARS_WAIT)
+            else:
+                unproven, among = now if unproven is None else unproven, ", among what may be stars or a draft"
+            view = (*view[:3], without_stars(view[3]))
+        summary = describe(view, old_screen, history_ok) + among
         if summary != shown:
             shape = text_shape(view[3]) if view is not None else None
             log(f"+{elapsed:.1f}s after /clear: {summary}" + (f" ({shape})" if shape else ""))
@@ -3560,6 +3626,9 @@ def await_fresh_chat(record, state, old_screen, cleared_turn, cache, rebased=Fal
         # the guard stays armed and the hook holds it (then the retry below) or cancels, as without a redraw.
         arriving = cache.get("turns") == "pending" or (
             view is not None and view[3] is not None and (composer_text(view[3]) or "").startswith("<hc"))
+        if unproven is not None and not problem and not arriving and (
+                (fresh and not stars) or now - unproven >= UNPROVEN_WAIT):
+            problem = TEXT_APPEARED
         if redraw and not problem and not arriving:
             if not steady(view, redraw["view"], cleared_turn) or not fresh \
                     or screen_identity(view[3]) != screen_identity(before[3]):
@@ -3583,7 +3652,7 @@ def await_fresh_chat(record, state, old_screen, cleared_turn, cache, rebased=Fal
         if fresh:
             before = view
         pending = cache.get("turns") == "pending"  # a prompt is on its way to its hook: never settle meanwhile
-        if (view[0] == "idle" or (history_ok and view[0] == "done")) and fresh and not pending:
+        if (view[0] == "idle" or (history_ok and view[0] == "done")) and fresh and not pending and not stars:
             if settled is None or settled[0] != view[1:]:
                 settled = (view[1:], now)
             elif now - settled[1] >= SETTLE:
@@ -3593,6 +3662,9 @@ def await_fresh_chat(record, state, old_screen, cleared_turn, cache, rebased=Fal
         else:
             settled = None
         if elapsed >= limit:
+            if stars:
+                raise RuntimeError(f"Codex was still animating the fresh chat's empty prompt {elapsed:.1f}s after /clear "
+                                   f"({summary}); nothing was sent.")
             message = f"The fresh chat did not settle at an idle prompt within {limit:g}s after /clear ({summary})."
             # Never retried while a fresh-chat turn is still open: its prompt could still land. Nor after a redraw.
             if view[0] in {"working", "idle"} and view[3] is not None and composer_text(view[3]) == "" and not pending \
@@ -3871,7 +3943,7 @@ def reconcile_clear(record, old_screen, turn, error):
             time.sleep(POLL)
             continue
         status, now_turn, _, screen = view
-        if prompt_state(screen, old_screen) == "fresh":
+        if prompt_state(without_stars(screen), old_screen) == "fresh":  # the wait that follows lets the stars end
             log(f"/clear reconciled: a fresh chat is on screen after {error}")
             return {"turn": turn, "status": "idle", "reconciled": True}
         if screen is not None and prompt_state(screen, old_screen) == "old screen" and now_turn == turn \
@@ -4466,17 +4538,29 @@ def post_clear(record, state, context):
     settled_view = cache.pop("settled", None)  # with its own status: at `done` (after a held message) no frame passes
     set_stage(state, "fresh-ready")
     # Final recheck immediately before the continuation; a read Herdr reports incomplete is read again, briefly.
-    view = ready_view(record)
-    problem = fresh_chat_problem(view, state, record, old_screen, cleared_turn, False, cache, history_ok, since=since)
-    if problem in PASSING and cache.get("redraws", 0) < MAX_REDRAWS \
-            and passing_frame(view, settled_view, cleared_turn) is not None:
-        # A passing frame at this very moment: the whole wait and this recheck run once more.
-        cache["redraws"] = cache.get("redraws", 0) + 1
-        log("ready check: a passing frame of the empty prompt; settling again")
-        settled = await_fresh_chat(record, state, old_screen, cleared_turn, cache, True, held_base, history_ok, since,
-                                   settled_view, view, began)
+    again = set()
+    while True:
         view = ready_view(record)
         problem = fresh_chat_problem(view, state, record, old_screen, cleared_turn, False, cache, history_ok, since=since)
+        # Each at most once here: the first stars of this chat, late, or a passing frame at this very moment. The whole
+        # wait and this recheck then run once more. Stars that come back once some were seen are another new chat.
+        if problem == STARS_BACK and "stars_at" not in cache and stars_proven(view[3]):
+            kind, frame = "the first composer stars", (*view[:3], without_stars(view[3]))
+        elif problem in PASSING and cache.get("redraws", 0) < MAX_REDRAWS:
+            kind, frame = "a passing frame of the empty prompt", view
+        else:
+            break
+        if kind in again or passing_frame(frame, settled_view, cleared_turn) is None:
+            break
+        again.add(kind)
+        if frame is view:
+            cache["redraws"] = cache.get("redraws", 0) + 1
+        else:
+            cache["stars_at"] = time.monotonic()
+        log(f"ready check: {kind}; settling again")
+        settled = await_fresh_chat(record, state, old_screen, cleared_turn, cache, True, held_base, history_ok, since,
+                                   settled_view, frame, began)
+        settled_view = cache.pop("settled", None)
     if problem and not may_be_held(problem):
         raise RuntimeError(f"{problem} just before the continuation ({describe(view, old_screen, history_ok)}).")
     ready = view is not None and (view[0] == "idle" or (history_ok and view[0] == "done"))

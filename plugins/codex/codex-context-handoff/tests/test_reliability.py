@@ -1917,6 +1917,220 @@ class FreshComposerTextTests(PostClearStartupTests):
         self.assertIsNone(handoff.text_shape(None))
 
 
+# The three rows of an empty composer in a new chat, as Codex 0.180.0 drew them at 60 columns (tui.effects.starfield):
+# above the placeholder, its own line and beneath it. A new frame comes every 0.1 to 0.2 s.
+STAR_ROWS = (
+    ("                            ⠈     ⢀     ⠁                 ⠂",
+     "›⠁Ask Codex to do anything         ⠈      ⠁",
+     "       ⢀            ⠠     ⠄         ⠠          ⢀    ⠠     ⡀"),
+    ("                            ⠈     ⢀     ⠁          ⠐      ⠂",
+     "›⠁Ask Codex to do anything   ⠈     ⠈    ⠁ ⠁",
+     "       ⢀         ⠄  ⠠     ⠄                         ⠠ ⠄⠂  ⡀"),
+    ("⠁             ⠄             ⠈     ⢀                ⠐     ⠐⠂",
+     "› Ask Codex to do anything⡀        ⠈ ⠂    ⠁",
+     "       ⢀         ⠄  ⠠     ⠄         ⠠        ⢀            ⡀"),
+)
+
+
+def starry(rows, screen=FRESH):
+    return screen.replace("\n\n" + handoff.PLACEHOLDER + "\n\n", "\n" + "\n".join(rows) + "\n")
+
+
+@own_tests_only
+class ComposerStarsTests(FreshComposerTextTests):
+    """0.7.0 incident with Codex 0.180.0: a new chat animates stars in its empty composer for about 10 s."""
+
+    def stars(self, begin, end, last=None):
+        """Steps that show another star frame every 0.15 s from `begin` until `end`, then `last` (the empty prompt)."""
+        count = int((end - begin) / 0.15)
+        return [(begin + 0.15 * n, self.frame(starry(STAR_ROWS[n % 3]))) for n in range(count)] + [
+            (end, last or self.empty())]
+
+    def test_the_continuation_waits_until_the_stars_ended_and_the_prompt_settled(self):
+        for name, begin in (("a moment after the empty prompt", 1.4), ("from the first frame", 0.0)):
+            with self.subTest(name):
+                self.fresh_then(*self.stars(begin, 10.0))
+                self.assert_delivered_after(10.0)
+                self.assertIn("prompt fresh, among composer stars", self.log)
+                self.assertFalse(handoff.STARS.intersection(self.log))
+            self.again()
+
+    def test_the_stars_get_their_time_without_proof_of_the_prompt_hook_too(self):
+        (self.root / "session" / ".prompt-hook").unlink()  # otherwise a 12 s limit
+        self.fresh_then(*self.stars(3.0, 15.0))  # a slow start: they begin late
+        with patch.object(handoff, "SETTLE", 3.0):
+            self.assert_delivered_after(15.0)
+
+    def test_the_stars_during_a_startup_that_ends(self):
+        steps = self.stars(0.7, 10.0)
+        self.fresh_then((0.65, lambda: self.term.set(status="working")), *steps,
+                        (4.0, lambda: self.term.set(status="idle", turn=6)))
+        self.assert_delivered_after(10.0)
+
+    def test_stars_that_never_end_send_nothing(self):
+        (self.root / "session" / ".prompt-hook").unlink()
+        self.fresh_then(*self.stars(1.4, 60.0))
+        self.assert_final("still animating the fresh chat's empty prompt")
+        self.assertGreaterEqual(self.failed_at, 1.4 + handoff.STARS_WAIT)
+        self.assertLess(self.failed_at, 1.4 + handoff.STARS_WAIT + 1.0)
+
+    def test_a_draft_among_the_stars_is_final_even_when_erased(self):
+        above, _, beneath = STAR_ROWS[0]
+        drafts = {
+            "alone": FRESH.replace(handoff.PLACEHOLDER, f"› {self.SECRET_DRAFT}"),
+            "with stars around": starry((above, f"› {self.SECRET_DRAFT}   ⠈", beneath)),
+            "of the stars' own characters": FRESH.replace(handoff.PLACEHOLDER, "› ⠁"),
+            "after the placeholder's words": starry((above, f"{handoff.PLACEHOLDER} {self.SECRET_DRAFT} ⠈", beneath)),
+            "a second line": starry((above, f"{handoff.PLACEHOLDER} ⠈", f"  {self.SECRET_DRAFT} ⠂")),
+            "starting with a newline": starry((above, "›", f"  {self.SECRET_DRAFT}")),
+        }
+        for name, screen in drafts.items():
+            with self.subTest(name):
+                self.fresh_then(*self.stars(1.4, 3.0, self.frame(screen)), (3.3, self.empty()))
+                self.assert_final()
+                # Beneath a whole placeholder it could be a status line, until the next screen does not show it there.
+                self.assertLess(self.failed_at, 3.3 + (0.3 if name == "a second line" else 0))
+            self.again()
+
+    LOOKALIKES = (  # what a draft of the placeholder's own words and one-dot characters looks like, and a sparse real frame
+        ("", f"{handoff.PLACEHOLDER}⠁", ""),
+        ("", f"{handoff.PLACEHOLDER}   ⠈  ⠂", ""),
+        ("", f"{handoff.PLACEHOLDER} ⠈", "  ⠂"),
+        ("", handoff.PLACEHOLDER, "       ⢀"),
+    )
+
+    def test_a_draft_that_looks_like_stars_is_final_once_erased_or_left(self):
+        for rows in self.LOOKALIKES:
+            self.assertFalse(handoff.stars_proven(starry(rows)))
+            for name, at, before in (("at the empty prompt", 1.4, []), ("among the stars", 3.0, self.stars(1.4, 2.9))):
+                for erased in (True, False):
+                    with self.subTest(rows=rows, before=name, erased=erased):
+                        self.fresh_then(*before, (at, self.frame(starry(rows))),
+                                        *([(at + 1.0, self.empty())] if erased else []))
+                        self.assert_final()
+                        self.assertLess(self.failed_at, at + 0.4 + (1.0 if erased else handoff.UNPROVEN_WAIT))
+                    self.again()
+
+    def test_sparse_stars_of_a_narrow_terminal_pass_once_proven_ones_follow(self):
+        # 30 columns: nothing above the placeholder nor before its words for up to 1.9 s, then both again.
+        for proof in ((" ⠁", handoff.PLACEHOLDER, ""), ("", handoff.PLACEHOLDER.replace(" ", "⠁", 1), "")):
+            self.assertTrue(handoff.stars_proven(starry(proof)))
+            sparse = [(3.0 + 0.6 * n, self.frame(starry(rows))) for n, rows in enumerate(self.LOOKALIKES)]
+            with self.subTest(proof=proof):
+                self.fresh_then(*self.stars(1.4, 2.9), *sparse, (5.2, self.frame(starry(proof))), (10.0, self.empty()))
+                self.assert_delivered_after(10.0)
+            self.again()
+
+    def test_sparse_stars_that_nothing_proves_afterwards_stop_the_switch(self):
+        # Known limit at 30 to 40 columns: a real last frame may look exactly like such a draft just erased. Never sent.
+        for rows in self.LOOKALIKES:
+            with self.subTest("the last frame before the empty prompt", rows=rows):
+                self.fresh_then(*self.stars(1.4, 9.8), (9.8, self.frame(starry(rows))), (10.05, self.empty()))
+                self.assert_final()
+            self.again()
+            with self.subTest("the first stars, at the last check", rows=rows):
+                self.fresh_then()
+                with self.before_the_continuation((0.1, self.empty()), rows=rows):
+                    self.assert_final("just before the continuation")
+            self.again()
+
+    def test_a_worker_message_after_sparse_stars_is_still_held(self):
+        pasted = FRESH.replace(handoff.PLACEHOLDER, "› " + REPORT_TEXT[:40])
+        self.fresh_then((1.4, self.frame(starry(self.LOOKALIKES[0]))), (2.0, self.frame(pasted)), (2.4, self.held))
+        self.assert_held_then_delivered()
+
+    def test_a_person_s_prompt_among_the_stars_cancels(self):
+        self.fresh_then(*self.stars(1.4, 10.0), (4.0, lambda: self.deliver("my own request", session="fresh")))
+        self.assert_final("cancelled")
+        self.assertLess(self.failed_at, 4.4)
+
+    def test_a_worker_message_among_the_stars_is_still_held(self):
+        pasted = FRESH.replace(handoff.PLACEHOLDER, "› " + REPORT_TEXT[:40])
+        self.fresh_then(*self.stars(1.4, 3.0, self.frame(pasted)), (3.2, self.held))
+        self.assert_held_then_delivered()
+
+    def test_another_chat_or_dialog_among_the_stars_is_final(self):
+        for name, fields in {"turn": dict(turn=7), "blocked": dict(status="blocked")}.items():
+            with self.subTest(name):
+                self.fresh_then(*self.stars(1.4, 10.0), (4.0, lambda: self.term.set(**fields)))
+                self.assert_final("ran something besides|reported blocked")
+                self.assertLess(self.failed_at, 4.4 + handoff.INPUT_SETTLE)  # a hook may still explain the turn
+            self.again()
+
+    def test_a_passing_frame_among_the_stars_settles_after_them(self):
+        pulled = starry(STAR_ROWS[0]).replace(STAR_ROWS[0][2] + "\n", "")
+        self.fresh_then(*self.stars(0.6, 3.0, self.frame(pulled)), *self.stars(3.3, 10.0))
+        self.assert_delivered_after(10.0)
+
+    def before_the_continuation(self, *then, rows=STAR_ROWS[0]):
+        """The next star frame shows exactly at the recheck right before the continuation."""
+        original, seen = handoff.ready_view, []
+        def ready(record):
+            if not seen:
+                seen.append(self.clock.now - self.cleared_at)
+                self.term.set(screen=starry(rows))
+                for seconds, action in then:
+                    self.clock.at(seconds, action)
+            return original(record)
+        return patch.object(handoff, "ready_view", side_effect=ready)
+
+    def test_stars_that_start_only_at_the_last_check_are_waited_out(self):
+        self.fresh_then()
+        with self.before_the_continuation((8.0, self.empty())):
+            self.assert_delivered_after(8.0)
+
+    def test_late_first_stars_do_not_depend_on_the_passing_frames_already_waited_out(self):
+        pulled = [(1.0, self.frame(self.PULLED)), (1.3, self.empty()), (1.9, self.frame(self.PULLED)), (2.2, self.empty())]
+        self.assertEqual(handoff.MAX_REDRAWS, 2)
+        self.fresh_then(*pulled)
+        with self.before_the_continuation((10.0, self.empty())):
+            self.assert_delivered_after(10.0)
+
+    def test_late_first_stars_and_a_passing_frame_at_the_last_check_get_one_more_look_each(self):
+        original = handoff.ready_view
+        for frames, delivered in (((self.PULLED, starry(STAR_ROWS[0])), True), ((starry(STAR_ROWS[0]), self.PULLED), True),
+                                  ((starry(STAR_ROWS[0]), starry(STAR_ROWS[1])), False),
+                                  ((starry(self.LOOKALIKES[0]),), False)):
+            left = list(frames)
+            def ready(record):
+                if left:
+                    self.term.set(screen=left.pop(0))
+                    self.clock.at(0.5, self.empty())
+                return original(record)
+            self.fresh_then()
+            with self.subTest(frames=frames), patch.object(handoff, "ready_view", side_effect=ready):
+                if delivered:
+                    self.assert_delivered_after(2.6 + handoff.SETTLE)
+                else:
+                    self.assert_final("just before the continuation")
+            self.again()
+
+    def test_stars_that_come_back_after_the_prompt_settled_are_another_chat(self):
+        self.fresh_then(*self.stars(1.4, 5.0))
+        with self.before_the_continuation((0.1, self.empty())):
+            self.assert_final("new chat's animated empty prompt appeared just before the continuation")
+
+    def test_only_the_whole_placeholder_among_stars_is_cleaned(self):
+        for rows in STAR_ROWS:
+            self.assertEqual(handoff.without_stars(starry(rows)), FRESH)
+            self.assertNotEqual(handoff.prompt_state(starry(rows), OLD), "fresh")  # what 0.7.0 stopped at
+            self.assertNotEqual(handoff.composer_text(starry(rows)), "")  # nothing else takes it for sendable
+            self.assertEqual(handoff.text_shape(starry(rows)), "the placeholder among Codex's composer stars")
+        logo = FRESH.replace("  >_", "  ⣿⠁⢀⣿\n  >_")  # Codex's own drawing above, and stars far from the composer
+        above, line, beneath = STAR_ROWS[0]
+        for screen in (None, "", FRESH, OLD, logo, FRESH.replace(handoff.PLACEHOLDER, "› ⠁"),
+                       FRESH.replace(handoff.PLACEHOLDER, "›⠁"), starry((above, line + " x", beneath)),
+                       starry((above, line.replace("Ask Codex", "Ask⠁Codex"), beneath)),
+                       starry((above, line.replace("anything", "⠿"), beneath)), starry((above, line + "⠿", beneath))):
+            self.assertIs(handoff.without_stars(screen), screen)
+
+    def test_stars_in_the_original_chat_are_never_its_idle_prompt(self):
+        # They show only in a new chat: a manual /new during the cancellation window.
+        self.assertEqual(handoff.grace_change({"status": {"app": "codex", "state": "idle"}, "turn": 5}, 5,
+                                              starry(STAR_ROWS[0]), handoff.screen_identity(OLD), OLD),
+                         "text in the composer")
+
+
 class CoreReviewWorkerTests(WorkerReviewTests):
     def test_m3_session_start_is_utc_whatever_the_local_zone(self):
         import time as clock
@@ -2442,6 +2656,16 @@ class SwitchReconcileTests(SwitchTests):
         self.on_keys = keys
         self.run_switch()
         self.assertEqual(len(calls), 1)
+        self.assert_delivered_once(["request"])
+
+    def test_a_lost_clear_reply_with_a_new_chat_among_stars_is_reconciled(self):
+        def keys():
+            for n in range(60):
+                self.clock.at(0.3 + 0.15 * n, lambda rows=STAR_ROWS[n % 3]: self.term.set(screen=starry(rows), status="idle"))
+            self.clock.at(10.0, lambda: self.term.set(screen=FRESH))
+            raise handoff.subprocess.TimeoutExpired("hc", 8)
+        self.on_keys = keys
+        self.run_switch()
         self.assert_delivered_once(["request"])
 
     def test_an_os_error_typing_clear_is_reconciled_and_never_typed_twice(self):
