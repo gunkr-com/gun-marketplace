@@ -11,7 +11,7 @@ codex plugin marketplace add gunkr-com/gun-marketplace
 codex plugin add codex-context-handoff@gun-marketplace
 ```
 
-Open a new Codex CLI session. Review the plugin's `Stop`, `PreToolUse`, `PostToolUse`, and `UserPromptSubmit` hooks in `/hooks` before trusting them. A plugin update that changes the hooks must be trusted again; 0.4.0 adds `PreToolUse`, and until it is trusted the tool-call gate below does not run. Trust 0.7.1 again after updating.
+Open a new Codex CLI session. Review the plugin's `Stop`, `PreToolUse`, `PostToolUse`, and `UserPromptSubmit` hooks in `/hooks` before trusting them. A plugin update that changes the hooks must be trusted again; 0.4.0 adds `PreToolUse`, and until it is trusted the tool-call gate below does not run. Trust 0.7.2 again after updating.
 
 Install changes as a new plugin version and trust its hooks again. Do not edit the installed copy under `~/.codex/plugins/cache/`: Codex then treats the plugin as changed ("hook approval required") and skips its hooks until they are trusted again, so a handoff can lose its note silently (its `Stop` hook never runs). A chat keeps the hooks it loaded at start; new behavior applies to chats started (or resumed) after the update is installed and trusted.
 
@@ -33,7 +33,9 @@ Inside a Herdr terminal (`HC_TERMINAL_ID` is set), the launcher changes only int
 - `CODEX_CONTEXT_HANDOFF=0` turns off the handoff only; full access and `--no-daemon` still apply.
 - `CODEX_HERDR_FULL_ACCESS=force` (set by `codex-herdr`) applies the same rules outside Herdr and is removed before Codex starts.
 
-Everything else runs the real `codex` unchanged: `exec`, `review`, `app-server`, `plugin`, `agents`, and other subcommands; `--help`, `--version`, and `--remote` anywhere before `--`; an `-i` image list followed by a subcommand name; and launches outside Herdr. The launcher finds the real `codex` by skipping itself and any copy of itself on `PATH`. The exceptions are the plugin's own helpers, `codex context-handoff request-transfer` (see Goals) and `codex context-handoff workers|restored|status` (see Restore checklist and Herdr workers), which never start Codex.
+In a folder you list yourself, a plain `codex` can also open a chat that has Codex's Goal tools from its first turn; see "Goal tools from the start". Everything else runs the real `codex` unchanged: `exec`, `review`, `app-server`, `plugin`, `agents`, and other subcommands; `--help`, `--version`, and `--remote` anywhere before `--`; an `-i` image list followed by a subcommand name; and launches outside Herdr. The launcher finds the real `codex` by skipping itself and any copy of itself on `PATH`. The exceptions are the plugin's own helpers, `codex context-handoff request-transfer` (see Goals) and `codex context-handoff workers|restored|status` (see Restore checklist and Herdr workers), which never start Codex.
+
+Goal tools from the start need the launcher to find `hooks/resume_target.py` beside its own `bin` folder (symlinks are followed). Link to it as above, or copy `bin/` and `hooks/` together into one versioned folder and link `~/.local/bin/codex` to the `bin/codex` there. A copy of `bin/codex` alone still does everything else.
 
 Without the launcher, start Codex with `CODEX_CONTEXT_HANDOFF=1 codex --no-daemon` (or `codex resume --no-daemon <id>`).
 
@@ -145,6 +147,30 @@ The model command of 0.6.8 is not typed on this route: the chat is created on th
 - The route was built against Codex CLI 0.179.0 (`/resume <id>`, `thread/start` of its app-server). `CODEX_CONTEXT_HANDOFF_RESUME=0` turns it off, and Goals then stay as in 0.6.8.
 
 Automated tests replace the creation step and cover the choice of route, the switch, the receipt and the tool gate; the creation step has its own tests against a stand-in app-server. Live checks with Codex CLI 0.179.0 covered two consecutive handoffs (A to B to C) that kept the Goal's objective and remaining budget and the model in Persistent mode.
+
+## Goal tools from the start (0.7.2)
+
+Codex 0.179 and 0.180 open every new chat without Goal tools while the model list offers a model with the `persistent` effort. Codex adds that to its own request for the chat, after your settings, so `--enable goals`, `-c features.goals=true` and `[features] goals = true` in `config.toml` do not change it (checked in the 0.180.0 source; the two flags also in a live run). A Goal registered in such a chat from outside, for example through a separate `codex app-server`, reads as active but never runs: Codex counts no token for it, the model has no tool to pause it, and the handoff leaves it where it is. Do not register Goals that way.
+
+A resumed chat has the tools. So in folders you choose, the launcher has Codex create an empty chat (the same step as in "A Goal moves to a resumed chat") and opens it with `codex resume <id>`.
+
+**Turn it on** for a project, once, in your login home folder:
+
+```bash
+cd /path/to/project && pwd -P >> ~/.codex/context-handoff-goal-launch
+```
+
+The file holds one absolute folder per line; a line covers the folders inside it too. Lines that are not existing folders are ignored. Remove the line to turn it off. Only this file turns it on, in your login home whatever `HOME` and `CODEX_HOME` say: no file in a repository does, nor a variable that a project sets. The chat itself is created in the `CODEX_HOME` that Codex uses.
+
+**When it applies.** Only to an interactive launch in a top-level Herdr terminal with no argument but `--dangerously-bypass-approvals-and-sandbox`, `--yolo` or `--no-daemon`. A prompt, a subcommand (`resume`, `fork`, `exec`, ...) or any other option (`-m`, `-c`, `-p`, `-s`, `-a`, `-C`, ...) keeps the launch as it was. A Herdr worker keeps its usual launch too: in a listed folder the launcher asks `hc get --json` about the terminal, and goes on only when it is live, has no `parent`, and is the one this launcher runs in. `CODEX_CONTEXT_HANDOFF=0` and `CODEX_CONTEXT_HANDOFF_RESUME=0` turn it off for a launch.
+
+**What stays the same.** The launcher names no model, effort, profile or reviewer: Codex uses your configuration, and the saved chat must hold exactly what Codex answered, with the full access a plain launch gets anyway. No model is called before your first prompt, and your configuration file is not changed. If anything fails, or takes more than about 6 seconds, the launcher says so in one line and starts Codex as usual, without Goal tools.
+
+**Limits.**
+
+- `/clear` and `/new` still open a chat without Goal tools. That includes the handoff of a chat *without* an active Goal, which types `/clear`: the chat after it has none. A chat with an active Goal that Codex is counting moves with `/resume` (0.7.0) and keeps them. To get them back, exit and start `codex` again in the folder.
+- The chat is saved before you type anything, with one fixed line that Codex needs in order to save it. A chat you leave unused stays in the list of chats, and `codex resume --last` can pick it.
+- It does not repair a chat that is already open without Goal tools (see "A Goal that Codex is not running").
 
 ## Codex 0.179: a Goal stays, Persistent mode moves (0.6.8)
 

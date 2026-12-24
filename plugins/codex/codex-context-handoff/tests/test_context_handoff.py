@@ -2505,6 +2505,150 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(self.launch("exec", "x", HC_TERMINAL_ID="", CODEX_HERDR_FULL_ACCESS="force"),
                          {"argv": ["exec", "x"], "optin": None})
 
+    # A terminal of its own, whose shell (this test process stands in for it) the launcher runs below.
+    TOP = f'{{"address": "t1", "state": "live", "parent": null, "pid": {os.getpid()}}}'
+
+    def goal_home(self, *lines):
+        """A Codex home and a project folder, with the personal opt-in file listing `lines`, a real `codex` whose
+        app-server is the stand-in of test_resume_target.py, and an `hc` that prints self.terminal."""
+        home, project = self.base / "goal-home", self.base / "project"
+        (project / "sub").mkdir(parents=True)
+        home.mkdir()
+        self.listed = self.base / "person" / ".codex" / "context-handoff-goal-launch"
+        self.listed.parent.mkdir(parents=True)
+        self.terminal = self.base / "terminal.json"
+        self.terminal.write_text(self.TOP)
+        hc = self.real_dir / "hc"
+        hc.write_text(f"#!{sys.executable}\nimport os, sys\nassert sys.argv[1:] == ['get', '--json', 't1']\n"
+                      f"text = open({str(self.terminal)!r}).read()\n"
+                      "print(text.replace('LAUNCHER', str(os.getppid())))\nsys.exit(not text)\n")
+        hc.chmod(0o755)
+        self.listed.write_text("\n".join(lines or (str(project),)) + "\n")
+        plan = self.base / "plan.json"
+        plan.write_text(json.dumps({
+            "log": str(self.base / "server.jsonl"),
+            "answer": {"model": "gpt-x", "reasoningEffort": "high", "approvalsReviewer": "user"},
+            "turn": {"model": "gpt-x", "effort": "high", "approvals_reviewer": "user"},
+            "settings": {"model": "gpt-x", "reasoning_effort": "high", "approvals_reviewer": "user",
+                         "requested_approvals_reviewer": None, "collaboration_mode": None},
+        }))
+        server = [sys.executable, "-B", str(PLUGIN / "tests" / "test_resume_target.py"), "--fake-server", str(plan)]
+        (self.real_dir / "codex").write_text(
+            f"#!{sys.executable}\nimport os, sys\nif sys.argv[1:] == ['app-server']:\n"
+            f"    os.execv({sys.executable!r}, {server!r} + ['app-server'])\n{FAKE_CODEX}")
+        return home, project
+
+    def goal_launch(self, home, folder, *args, shim=SHIM, tty=True, **env):
+        """What `codex <args>` started in `folder`: (argv, chats created, what the launcher said)."""
+        environment = {
+            "PATH": os.pathsep.join(map(str, (self.shim_dir, self.real_dir))), "RECORD": str(self.record),
+            "HC_TERMINAL_ID": "t1", "CODEX_HOME": str(home), **env,
+        }
+        log = self.base / "server.jsonl"
+        log.unlink(missing_ok=True)
+        shutil.rmtree(home / "sessions", ignore_errors=True)
+        ours, theirs = os.openpty()
+        try:
+            # The person's login home is a test folder; the launcher does not take it from HOME.
+            run = (f"import pwd, runpy, types; "
+                   f"pwd.getpwuid = lambda uid: types.SimpleNamespace(pw_dir={str(self.base / 'person')!r}); "
+                   f"runpy.run_path({str(shim)!r}, run_name='__main__')")
+            done = subprocess.run([sys.executable, "-B", "-c", run, *args], cwd=folder, env=environment, text=True,
+                                  stdin=theirs if tty else subprocess.DEVNULL, stdout=theirs, stderr=subprocess.PIPE,
+                                  timeout=20)
+        finally:
+            os.close(ours)
+            os.close(theirs)
+        done.check_returncode()
+        argv = json.loads(self.record.read_text())["argv"]
+        self.record.unlink()
+        return argv, len(list(home.glob("sessions/*.jsonl"))), done.stderr
+
+    CHAT = "01a2a157-0a91-7951-b15f-a2bed8e4ce8a"  # the stand-in server's thread
+
+    def test_a_plain_launch_in_a_listed_folder_resumes_a_chat_codex_created(self):
+        home, project = self.goal_home()
+        for folder in (project, project / "sub"):
+            self.assertEqual(self.goal_launch(home, folder),
+                             (["resume", BYPASS, "--no-daemon", self.CHAT], 1, ""))
+        # cx: the full-access flag given by hand is kept once, where resume reads it.
+        self.assertEqual(self.goal_launch(home, project, BYPASS)[0], ["resume", "--no-daemon", self.CHAT, BYPASS])
+        self.assertEqual(self.goal_launch(home, project, "--no-daemon")[0],
+                         ["resume", BYPASS, self.CHAT, "--no-daemon"])
+        self.assertEqual([p.name for p in home.iterdir()], ["sessions"])
+
+    def test_a_worker_or_a_terminal_herdr_does_not_vouch_for_gets_the_usual_launch(self):
+        home, project = self.goal_home()
+        usual = ([BYPASS, "--no-daemon"], 0, "")
+        for text in (self.TOP.replace("null", '"t0"'), self.TOP.replace('"parent": null, ', ""),
+                     self.TOP.replace("t1", "t2"), self.TOP.replace("live", "exited"),
+                     self.TOP.replace(str(os.getpid()), "999999"),  # an HC_TERMINAL_ID handed on to another terminal
+                     self.TOP.replace(str(os.getpid()), "null"), '{"parent": null}',
+                     '{"error": {"kind": "not_found"}}', "[]", "not json", ""):
+            with self.subTest(text):
+                self.terminal.write_text(text)
+                self.assertEqual(self.goal_launch(home, project), usual)
+        self.terminal.write_text(self.TOP.replace(str(os.getpid()), "LAUNCHER"))  # the terminal's own program
+        self.assertEqual(self.goal_launch(home, project)[1], 1)
+        (self.real_dir / "hc").unlink()
+        self.assertEqual(self.goal_launch(home, project), usual)
+
+    def test_every_other_launch_in_a_listed_folder_stays_as_it_was(self):
+        home, project = self.goal_home()
+        for args in (("fix it",), ("-m", "gpt-x"), ("-c", "model=o3"), ("-p", "work"), ("-s", "read-only"),
+                     ("-a", "never"), ("--approve-for-me",), ("-C", "/"), ("--search",), ("--enable", "goals"),
+                     ("resume",), ("resume", "x"), ("fork", "x"), ("exec", "hi"), ("--version",), ("--", "x"),
+                     ("--model", "gpt-x", BYPASS, "--no-daemon")):
+            with self.subTest(args):
+                expected = self.launch(*args)["argv"]
+                self.assertEqual(self.goal_launch(home, project, *args), (expected, 0, ""))
+
+    def test_the_goal_launch_has_off_switches_and_needs_a_terminal_of_its_own(self):
+        home, project = self.goal_home()
+        usual = [BYPASS, "--no-daemon"]
+        for env in ({"CODEX_CONTEXT_HANDOFF": "0"}, {"CODEX_CONTEXT_HANDOFF_RESUME": "0"},
+                    {"CODEX_THREAD_ID": "chat1"}, {"CODEX_SESSION_ID": "chat1"},
+                    {"HC_TERMINAL_ID": "", "CODEX_HERDR_FULL_ACCESS": "force"}):
+            with self.subTest(env):
+                self.assertEqual(self.goal_launch(home, project, **env), (usual, 0, ""))
+        self.assertEqual(self.goal_launch(home, project, HC_TERMINAL_ID=""), ([], 0, ""))
+        self.assertEqual(self.goal_launch(home, project, tty=False), (usual, 0, ""))
+
+    def test_only_the_personal_file_lists_a_folder(self):
+        home, project = self.goal_home("project", "# " + str(self.base / "project"), "", str(self.base / "project-2"))
+        for place in (home, project, project / ".codex"):  # nor can a repository, or a CODEX_HOME or HOME it sets
+            place.mkdir(exist_ok=True)
+            (place / "context-handoff-goal-launch").write_text(str(project) + "\n")
+        usual = ([BYPASS, "--no-daemon"], 0, "")
+        self.assertEqual(self.goal_launch(home, project), usual)
+        self.assertEqual(self.goal_launch(project / ".codex", project), usual)
+        self.assertEqual(self.goal_launch(home, project, HOME=str(project)), usual)
+        self.listed.unlink()
+        self.assertEqual(self.goal_launch(home, project), usual)
+
+    def test_a_line_that_names_no_folder_is_passed_over(self):
+        loop, gone = self.base / "loop", self.base / "gone"
+        loop.symlink_to(loop)
+        bad = ("/bad\0path", str(loop), str(loop / "x"), str(gone), "/" + "x" * 5000)
+        home, project = self.goal_home(*bad)
+        self.assertEqual(self.goal_launch(home, project), ([BYPASS, "--no-daemon"], 0, ""))
+        (self.base / "link").symlink_to(project)
+        self.listed.write_text("\n".join((*bad, str(self.base / "link"))) + "\n")  # the good line after them still counts
+        self.assertEqual(self.goal_launch(home, project)[0], ["resume", BYPASS, "--no-daemon", self.CHAT])
+        self.listed.write_bytes(b"\xff\xfe" + str(project).encode())
+        self.assertEqual(self.goal_launch(home, project), ([BYPASS, "--no-daemon"], 0, ""))
+
+    def test_a_chat_that_cannot_be_created_leaves_the_usual_launch(self):
+        home, project = self.goal_home()
+        argv, chats, said = self.goal_launch(home, project, shim=self.copy_dir / "codex")  # a copy without hooks/
+        self.assertEqual((argv, chats), ([BYPASS, "--no-daemon"], 0))
+        self.assertIn("without Goal tools (FileNotFoundError)", said)
+        plan = json.loads((self.base / "plan.json").read_text())
+        (self.base / "plan.json").write_text(json.dumps(dict(plan, error="thread/start")))
+        argv, chats, said = self.goal_launch(home, project)
+        self.assertEqual((argv, chats), ([BYPASS, "--no-daemon"], 0))
+        self.assertIn("refused thread/start", said)
+
     def helper_home(self, session="chat1"):
         home = self.base / "codex-home"
         data = home / "plugins" / "data"
