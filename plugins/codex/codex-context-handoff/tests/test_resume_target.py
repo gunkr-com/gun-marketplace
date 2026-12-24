@@ -135,8 +135,8 @@ def serve(plan_path):
             result["thread"].update(plan.get("thread", {}))
         elif method == "thread/inject_items":
             turn = {key: value for key, value in dict(
-                TURN, model=start.get("model"), effort=(start.get("config") or {}).get("model_reasoning_effort"),
-                approval_policy=start.get("approvalPolicy"), approvals_reviewer=start.get("approvalsReviewer"),
+                TURN, model=start.get("model", TURN["model"]), effort=(start.get("config") or {}).get("model_reasoning_effort"),
+                approval_policy=start.get("approvalPolicy"), approvals_reviewer=start.get("approvalsReviewer", "user"),
                 sandbox_policy={"type": start.get("sandbox")}).items() if value is not None}
             said = request["params"]["items"][0]["content"][0]["text"]
             write_rows(path, changed(saved_rows(thread, cwd, turn, said), plan))
@@ -311,6 +311,38 @@ class Create(Folders):
         target = self.create(options)
         self.assertIsNone(target.effort)
         self.assertNotIn("config", self.requests()["thread/start"])
+
+    def launch(self, marker=rt.LAUNCH_MARKER, **plan):
+        said = {"model": "gpt-6.2-sol", "reasoningEffort": "medium", "approvalsReviewer": "user"}
+        saved = {"model": "gpt-6.2-sol", "effort": "medium", "approvals_reviewer": "user"}
+        settings = {"model": "gpt-6.2-sol", "reasoning_effort": "medium", "approvals_reviewer": "user",
+                    "requested_approvals_reviewer": None, "collaboration_mode": None}
+        plan = {"answer": dict(said, **plan.pop("answer", {})), "turn": dict(saved, **plan.pop("turn", {})),
+                "settings": dict(settings, **plan.pop("settings", {})), **plan}
+        path = self.root / "plan.json"
+        path.write_text(json.dumps(dict(plan, log=str(self.log))), encoding="utf-8")
+        return rt.create(str(self.work), rt.LAUNCH, command=fake_codex(path), codex_home=str(self.home), marker=marker)
+
+    def test_a_chat_for_a_launch_names_no_model_effort_or_reviewer(self):
+        target = self.launch()
+        self.assertEqual((target.id, target.model, target.effort), (THREAD, "gpt-6.2-sol", "medium"))
+        asked = self.requests()
+        self.assertEqual(asked["thread/start"], {"ephemeral": False, "approvalPolicy": "never",
+                                                 "sandbox": "danger-full-access", "threadSource": "user"})
+        self.assertEqual(asked["thread/inject_items"]["items"][0]["content"][0]["text"], rt.LAUNCH_MARKER)
+
+    def test_a_chat_for_a_launch_is_checked_like_any_other(self):
+        for words, plan in (
+            ("another sandbox", {"answer": {"sandbox": {"type": "readOnly"}}}),
+            ("another approval", {"answer": {"approvalPolicy": "on-request"}}),
+            ("another permission profile", {"answer": {"activePermissionProfile": {"id": "work"}}}),
+            ("did not say", {"answer": {"model": None}}),
+            ("model or effort", {"turn": {"effort": "high"}}),
+            ("model or effort", {"settings": {"model": "gpt-6.3-astra"}}),
+            ("configuration file changed", {"trust": True}),
+        ):
+            with self.subTest(words, plan=plan):
+                self.refused(words, self.launch, **plan)
 
     def test_other_lines_from_the_server_are_passed_over(self):
         self.assertEqual(self.create(noise=True).id, THREAD)

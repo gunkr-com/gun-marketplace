@@ -22,12 +22,17 @@ sets CODEX_CONTEXT_HANDOFF=1 so the handoff hooks run in the foreground process.
   run by the model from inside an opted-in chat: it finds that chat's plugin
   data (from CODEX_THREAD_ID or CODEX_SESSION_ID) and runs the installed hook
   script with --request-transfer. It never starts codex.
+- In a folder that the person listed in ~/.codex/context-handoff-goal-launch,
+  a plain `codex` opens a chat that has Codex's Goal tools (see goal_launch).
 - `codex context-handoff workers|restored|status ...` are the receiving chat's
   restore helpers (worker review and restore confirmation), found and checked
   the same way and run as the hook script's --helper. They never start codex.
 """
 
+import importlib.util
+import json
 import os
+import pwd
 import re
 import subprocess
 import sys
@@ -39,6 +44,10 @@ SESSION = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
 HELPER = ["context-handoff", "request-transfer"]
 RESTORE_HELPERS = {"workers", "restored", "status"}
 BYPASS = "--dangerously-bypass-approvals-and-sandbox"
+# One absolute folder per line, in the login home of the person. Only this file turns goal_launch on: nothing in a
+# repository does, nor a HOME or CODEX_HOME that a repository's tools set.
+GOAL_LAUNCH = Path(".codex") / "context-handoff-goal-launch"
+PLAIN_FLAGS = {BYPASS, "--yolo", "--no-daemon"}
 VALUE_OPTIONS = {
     "-c", "--config", "--enable", "--disable", "--remote", "--remote-auth-token-env",
     "-m", "--model", "--local-provider", "-p", "--profile", "-s", "--sandbox",
@@ -139,6 +148,70 @@ def launch_plan(args):
     return 0, 0
 
 
+def goal_folder():
+    """True when the current folder is one the person listed in GOAL_LAUNCH, or is inside one. A line that is not
+    an absolute path of an existing folder is passed over."""
+    try:
+        lines = (Path(pwd.getpwuid(os.getuid()).pw_dir) / GOAL_LAUNCH).read_text(encoding="utf-8").splitlines()
+        here = Path.cwd().resolve(strict=True)
+    except (OSError, ValueError, RuntimeError, KeyError):
+        return False
+    for line in map(str.strip, lines):
+        try:
+            folder = Path(line).resolve(strict=True) if os.path.isabs(line) else None
+        except (OSError, ValueError, RuntimeError):  # missing, a NUL byte, a loop of symlinks
+            continue
+        if folder is not None and folder in (here, *here.parents):
+            return True
+    return False
+
+
+def top_level(terminal):
+    """True when Herdr says that this process runs in that terminal and that no other terminal started it: a
+    worker has a `parent`, and an HC_TERMINAL_ID handed on from elsewhere names a terminal of other processes."""
+    try:
+        done = subprocess.run(["hc", "get", "--json", terminal], capture_output=True, text=True, timeout=3)
+        info = json.loads(done.stdout) if done.returncode == 0 else None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+    return (
+        isinstance(info, dict) and info.get("address") == terminal and info.get("state") == "live"
+        and info.get("parent", "unknown") is None and info.get("pid") in {os.getpid(), *ancestors()}
+    )
+
+
+def goal_launch(args, env, real):
+    """The id of an empty chat to resume instead of opening a new one, or None for the usual launch.
+
+    Codex opens every new chat without its Goal tools while its model list offers the `persistent` effort, and
+    no setting or flag changes that; a resumed chat has them. So in a folder the person opted in, a plain
+    interactive launch in a top-level Herdr terminal has Codex itself create an empty chat (hooks/resume_target.py), which is
+    then resumed. Any prompt, subcommand or option of the person's other than PLAIN_FLAGS keeps the usual launch, as
+    do the handoff's own off switches. Whatever goes wrong, Codex starts as usual.
+    """
+    if any(arg not in PLAIN_FLAGS for arg in args) or not TERMINAL.fullmatch(env.get("HC_TERMINAL_ID", "")):
+        return None
+    if "0" in (env.get("CODEX_CONTEXT_HANDOFF"), env.get("CODEX_CONTEXT_HANDOFF_RESUME")):
+        return None
+    if env.get("CODEX_THREAD_ID") or env.get("CODEX_SESSION_ID"):
+        return None  # started by a tool call of another chat
+    if not (sys.stdin.isatty() and sys.stdout.isatty() and goal_folder() and top_level(env["HC_TERMINAL_ID"])):
+        return None
+    try:
+        home = Path(env.get("CODEX_HOME") or Path.home() / ".codex")
+        sys.dont_write_bytecode = True  # the plugin's folder stays as it was installed
+        path = Path(__file__).resolve().parent.parent / "hooks" / "resume_target.py"
+        spec = importlib.util.spec_from_file_location("codex_context_handoff_resume_target", path)
+        step = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(step)
+        return step.create(os.getcwd(), step.LAUNCH, command=(real,), codex_home=str(home.resolve()),
+                           marker=step.LAUNCH_MARKER, env=env).id
+    except Exception as error:  # never in the way of starting Codex
+        why = str(error) if type(error).__name__ == "Refused" else type(error).__name__
+        print(f"codex launcher shim: starting a usual chat, without Goal tools ({why})", file=sys.stderr)
+        return None
+
+
 def request_transfer(extra=None):
     """Run the installed handoff hook's transfer helper (or, with `extra`, a restore helper) for the chat
     this shell belongs to."""
@@ -200,6 +273,9 @@ def main():
     args = sys.argv[1:]
     env = dict(os.environ)
     forced = env.pop("CODEX_HERDR_FULL_ACCESS", "") == "force"
+    chat = goal_launch(args, env, real)
+    if chat:
+        args = ["resume", chat, *args]
     plan = None
     if forced or TERMINAL.fullmatch(env.get("HC_TERMINAL_ID", "")):
         plan = launch_plan(args)

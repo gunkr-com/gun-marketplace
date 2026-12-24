@@ -53,6 +53,10 @@ SERVER = ("app-server",)  # on standard input and output
 CLIENT = "codex_context_handoff"
 # The one line Codex needs in order to save the chat. A person never typed it; it only says what the chat is.
 MARKER = "Codex Context Handoff: this chat was created to continue another chat. The handoff note follows."
+# The same line for a chat that the launcher (bin/codex) opens instead of a new one.
+LAUNCH_MARKER = "Codex Context Handoff: this chat was opened by the launcher."
+# In place of Options: a chat for a full-access launch, on whatever model and effort Codex itself gives a new chat.
+LAUNCH = "launch"
 TIMEOUT = 6.0  # seconds creating a chat may take in all, the server's start and end included (a hook has 10)
 EXIT_WAIT = 1.5  # of those, the seconds kept for the server to end by itself once its input closed
 MAX_REPLY = 16 * 1024 * 1024  # bytes of one line from the server
@@ -314,7 +318,9 @@ def create(cwd, options, *, pid=None, command=None, codex_home=None, timeout=TIM
            env=None, stderr=None):
     """Have Codex create a clean chat in `cwd` that runs with `options`, and return it as a Target.
 
-    `options`: from source_options() or options_of(), the original chat's last turn. `pid`: the Codex process of
+    `options`: from source_options() or options_of(), the original chat's last turn; or LAUNCH, for a chat that
+    continues none: it names no model, effort or reviewer, only the full access of the launcher's own flag, and
+    what Codex answers is what the saved chat must then hold. `pid`: the Codex process of
     the terminal; the chat is created by the same program (executable_of). `command` instead names the program
     and its first arguments. `codex_home`: the Codex home to create the chat in (the environment's when None).
     `timeout`: seconds for everything; past it Refused is raised. `marker`: the one line added so that Codex
@@ -331,7 +337,8 @@ def create(cwd, options, *, pid=None, command=None, codex_home=None, timeout=TIM
     to_record) before typing anything, and checks it again with check() before it types `/resume`.
     """
     deadline = time.monotonic() + (timeout if isinstance(timeout, (int, float)) and timeout > 0 else 0)
-    if not isinstance(options, Options) or options_of(turn_of(options)) != options:
+    launch = isinstance(options, str) and options == LAUNCH
+    if not launch and (not isinstance(options, Options) or options_of(turn_of(options)) != options):
         raise Refused("The options for the new chat are not ones a chat can be started with.")
     if not isinstance(cwd, str) or not os.path.isabs(cwd) or not os.path.isdir(cwd):
         raise Refused("The folder for the new chat is not an existing absolute path.")
@@ -357,16 +364,27 @@ def create(cwd, options, *, pid=None, command=None, codex_home=None, timeout=TIM
         server.request("initialize", {"clientInfo": {"name": CLIENT, "title": "Codex Context Handoff", "version": version}})
         server.notify("initialized")
         # No "cwd": the server runs in the folder, and naming it would have Codex record the project as trusted.
-        start = {"ephemeral": False, "model": options.model, "approvalPolicy": options.approval,
-                 "approvalsReviewer": options.reviewer, "sandbox": options.sandbox, "threadSource": "user"}
-        if options.effort is not None:
-            start["config"] = {"model_reasoning_effort": options.effort}
+        if launch:
+            start = {"ephemeral": False, "approvalPolicy": "never", "sandbox": "danger-full-access",
+                     "threadSource": "user"}
+        else:
+            start = {"ephemeral": False, "model": options.model, "approvalPolicy": options.approval,
+                     "approvalsReviewer": options.reviewer, "sandbox": options.sandbox, "threadSource": "user"}
+            if options.effort is not None:
+                start["config"] = {"model_reasoning_effort": options.effort}
         answer = server.request("thread/start", start)
         thread = answer.get("thread") if isinstance(answer.get("thread"), dict) else {}
         identity = thread.get("id")
         if not isinstance(identity, str) or not THREAD.fullmatch(identity):
             raise Refused("Codex's app-server started a thread without a thread id.")
         got = reported(answer)
+        if launch:
+            options = options_of({
+                "model": got[0], "effort": got[1], "approval_policy": "never", "approvals_reviewer": got[4],
+                "sandbox_policy": {"type": "danger-full-access"},
+                "permission_profile": SUPPORTED["danger-full-access"]})
+            if options is None:
+                raise Refused("Codex did not say what the new chat would run with; no chat was saved.")
         if differing(options, got):
             raise Refused(f"Codex would run the new chat with another {', '.join(differing(options, got))}; "
                           "no chat was saved.")
