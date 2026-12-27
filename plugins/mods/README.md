@@ -17,7 +17,7 @@ A mod is a plugin that changes how Claude Code looks and behaves. This category 
 | [`context-meter`](context-meter) | Shows the git branch, how full the context window is, how much the last turn added, and how much of your plan limits you have used, in a band above the prompt | Terminal and the Desktop app's Code tab |
 | [`auto-pin`](auto-pin) | Pins a new session in the sidebar as soon as it starts | The Desktop app's Code tab |
 | [`context-handoff`](context-handoff) | Once the context window is 40% full, has Claude write hand-off notes and continues from them in a new Desktop app session (or after resetting the context) | The Desktop app's Code tab (in a terminal it can only compact in place) |
-| [`context-handoff-cli`](context-handoff-cli) | Once the context window is 40% full, has Claude write hand-off notes, then starts a fresh session in the same terminal with `/clear` and continues from them | Terminal |
+| [`context-handoff-cli`](context-handoff-cli) | Once the context window is 40% full, has Claude write hand-off notes, then starts a fresh session in the same terminal with `/clear` and continues from them, an active `/goal` included | Terminal |
 | [`session-end-unpin`](session-end-unpin) | When you ask to end a session and Claude finds nothing left, unpins it from the sidebar | The Desktop app's Code tab |
 
 Install one of the two hand-off mods: `context-handoff` where you work in the Desktop app, `context-handoff-cli` where you work in a terminal. `context-handoff-cli` does nothing outside an interactive terminal session, but with both installed, a terminal session would hand off twice.
@@ -186,7 +186,7 @@ claude plugin install context-handoff@gun-marketplace --config threshold=50
 
 The terminal's `context-handoff`. A terminal session has no Desktop app to open a new session in, so this mod starts the fresh session itself, with `/clear`, in the same terminal: a new session id and transcript, with the old conversation still there under `claude --resume`.
 
-After each turn it reads how full the context window is. Past the threshold (40% by default), it:
+After each turn, and before each tool call of a long one, it reads how full the context window is. Past the threshold (40% by default), it:
 
 1. Submits a prompt that has Claude record a hand-off, as `context-handoff` does: the project's `session-close` skill when it has one, else the session-close procedure in `CLAUDE.md`, else `PROGRESS.md`, else `HANDOFF.md` at the project root. Claude stops once the notes are written.
 2. When that turn ends, runs `/clear`, as if you had typed it.
@@ -198,9 +198,15 @@ Each step shows a toast and leaves a dim `context-handoff-cli:` line in the tran
 - If a message you had queued starts before `/clear` runs, it runs here first and the notes are recorded again after it. A message that runs after `/clear` was queued is quoted to the fresh session, which checks what came of it.
 - If the hand-off turn is interrupted or ends in an error, nothing is cleared: the mod gives up, says why, and tries again once the context has grown by another 5 points. A `/clear` of your own while the notes are being written gives the hand-off up too.
 - If `/clear` cannot be run, or runs without starting a fresh session, the mod compacts the conversation down to the notes here instead and continues from them (`fallback`).
-- The threshold counts from scratch in the fresh session.
+- The threshold counts from scratch in the fresh session. One that starts out past it is not handed off again until it has grown by another 5 points.
 - A message of yours that asks to end the session (`endPhrases`, the same default as `context-handoff`) starts no hand-off when its turn ends.
 - Outside an interactive terminal session (a `claude -p` run, an SDK host, the Desktop app) the mod does nothing, so a scripted run is never cleared. `/handoff-now` there records the notes and says no fresh session starts.
+
+**In the middle of a turn.** A turn can run for hours, so past the threshold the first tool call is denied, with a request to stop at a safe point. Reading and writing notes stays possible, and three more calls are let through to get there; a tool that is already running is not cut off. A message of yours, `/handoff-off`, a compaction that brings the context below the threshold, or 12 denied calls lifts it. In a [Herdr](https://herdr.dev) terminal this holds only for a top-level session: a worker another terminal started, or one whose parent cannot be read, hands off when its turn ends.
+
+**An active `/goal`.** `/clear` removes the session's goal, so the mod keeps its text in its own store first. The fresh session's first turn only checks the notes against the actual state; the mod then runs `/goal` with the same text, once. A goal that was met, cleared, paused or replaced in the meantime is not set again. Where that is uncertain, the mod sets nothing and shows the text and the command instead, also under `/handoff-status`. A goal that cannot be read or kept is never cleared away: the conversation is compacted, which keeps it. While a hand-off is ending a turn, the goal's own "keep going" is held back, and so is another Stop hook's block that Claude Code merged with it; that hook applies again in the fresh session.
+
+**Automatic compaction.** Claude Code's own compaction must come after the threshold, or the hand-off is never reached. On a 1M-token model it runs at about 367,000 tokens by default (measured on v2.1.358), before 40%. To move it to 500,000, set `"autoCompactWindow": 533000` in `~/.claude/settings.json` and start a new session.
 
 #### Options
 
@@ -280,7 +286,7 @@ mod는 Claude Code의 모양과 동작을 바꾸는 플러그인입니다. [gun-
 | [`context-meter`](context-meter) | git 브랜치, 컨텍스트 창이 얼마나 찼는지, 직전 턴이 얼마나 늘렸는지, 플랜 한도를 얼마나 썼는지를 입력창 위 한 줄로 표시 | 터미널, 데스크톱 앱 Code 탭 |
 | [`auto-pin`](auto-pin) | 새 세션이 시작되면 사이드바에 바로 고정 | 데스크톱 앱 Code 탭 |
 | [`context-handoff`](context-handoff) | 컨텍스트 창이 40% 차면 Claude가 인계 기록을 쓰게 하고, 데스크톱 앱 새 세션(또는 컨텍스트 초기화 뒤)에서 기록을 읽어 이어감 | 데스크톱 앱 Code 탭 (터미널에서는 제자리 압축만 가능) |
-| [`context-handoff-cli`](context-handoff-cli) | 컨텍스트 창이 40% 차면 Claude가 인계 기록을 쓰게 하고, 같은 터미널에서 `/clear`로 새 세션을 시작해 기록을 읽어 이어감 | 터미널 |
+| [`context-handoff-cli`](context-handoff-cli) | 컨텍스트 창이 40% 차면 Claude가 인계 기록을 쓰게 하고, 같은 터미널에서 `/clear`로 새 세션을 시작해 기록을 읽어 이어감. 진행 중인 `/goal`도 넘김 | 터미널 |
 | [`session-end-unpin`](session-end-unpin) | 세션 종료를 요청했을 때 Claude가 남은 일이 없다고 판단하면 사이드바 고정을 해제 | 데스크톱 앱 Code 탭 |
 
 인계 mod는 둘 중 하나만 설치하세요. 데스크톱 앱에서 작업하면 `context-handoff`, 터미널에서 작업하면 `context-handoff-cli`입니다. `context-handoff-cli`는 대화형 터미널 세션 밖에서는 아무것도 하지 않지만, 둘 다 설치하면 터미널 세션에서 인계가 두 번 일어납니다.
@@ -449,7 +455,7 @@ claude plugin install context-handoff@gun-marketplace --config threshold=50
 
 터미널용 `context-handoff`입니다. 터미널 세션에는 새 세션을 열어 줄 데스크톱 앱이 없으므로, 이 mod가 같은 터미널에서 `/clear`로 직접 새 세션을 시작합니다. 세션 ID와 기록 파일이 새로 생기고, 이전 대화는 `claude --resume`으로 다시 열 수 있습니다.
 
-턴이 끝날 때마다 컨텍스트 창이 얼마나 찼는지 읽고, 임계값(기본 40%)을 넘으면 다음을 차례로 합니다.
+턴이 끝날 때마다, 그리고 긴 턴에서는 도구를 호출하기 전마다 컨텍스트 창이 얼마나 찼는지 읽고, 임계값(기본 40%)을 넘으면 다음을 차례로 합니다.
 
 1. `context-handoff`처럼 Claude가 인계 기록을 쓰게 하는 프롬프트를 제출합니다. 프로젝트에 `session-close` 스킬이 있으면 그 스킬, 없으면 `CLAUDE.md`의 세션 종료 절차, `PROGRESS.md`, 프로젝트 루트의 `HANDOFF.md` 순서입니다. 기록을 다 쓰면 Claude는 멈춥니다.
 2. 그 턴이 끝나면 직접 입력한 것처럼 `/clear`를 실행합니다.
@@ -461,9 +467,15 @@ claude plugin install context-handoff@gun-marketplace --config threshold=50
 - 대기 중이던 메시지가 `/clear` 전에 시작되면 그 메시지를 여기서 먼저 처리하고 기록을 다시 씁니다. `/clear`가 큐에 들어간 뒤 실행된 메시지는 새 세션에 그대로 인용해 주어, 새 세션이 그 결과를 확인합니다.
 - 인계 턴이 중단되거나 오류로 끝나면 대화를 비우지 않습니다. 포기하고 이유를 알린 뒤, 컨텍스트가 5포인트 더 차면 다시 시도합니다. 기록을 쓰는 중에 직접 `/clear`해도 인계를 포기합니다.
 - `/clear`를 실행할 수 없거나, 실행했는데 새 세션이 시작되지 않으면 대신 여기서 대화를 기록 위치만 남기고 압축한 뒤 이어갑니다(`fallback`).
-- 새 세션에서는 임계값을 처음부터 다시 셉니다.
+- 새 세션에서는 임계값을 처음부터 다시 셉니다. 새 세션이 시작부터 임계값을 넘으면 5포인트가 더 찰 때까지 다시 인계하지 않습니다.
 - 세션을 끝내자는 메시지(`endPhrases`, 기본값은 `context-handoff`와 같음)는 그 턴이 끝나도 인계를 시작하지 않습니다.
 - 대화형 터미널 세션 밖(`claude -p` 실행, SDK 호스트, 데스크톱 앱)에서는 아무것도 하지 않습니다. 그래서 스크립트로 돌리는 실행이 비워질 일은 없습니다. 거기서 `/handoff-now`를 쓰면 기록만 쓰고 새 세션은 시작되지 않는다고 알립니다.
+
+**턴 중간.** 한 턴이 몇 시간씩 이어질 수 있으므로, 임계값을 넘은 뒤 첫 도구 호출을 막고 안전한 지점에서 멈추라고 요청합니다. 기록 파일 읽기와 쓰기는 계속 되고, 마무리에 쓸 도구 호출을 세 번 더 허용합니다. 이미 실행 중인 도구는 끊지 않습니다. 메시지를 보내거나, `/handoff-off`를 실행하거나, 압축으로 임계값 아래로 내려가거나, 12번 막히면 해제됩니다. [Herdr](https://herdr.dev) 터미널에서는 최상위 세션에만 적용합니다. 다른 터미널이 시작한 워커와 부모를 확인할 수 없는 세션은 턴이 끝날 때 인계합니다.
+
+**진행 중인 `/goal`.** `/clear`는 세션의 골을 지우므로, mod가 먼저 원문을 자기 저장소에 보관합니다. 새 세션의 첫 턴은 기록과 실제 상태만 대조하고, 그 뒤 mod가 같은 원문으로 `/goal`을 한 번 실행합니다. 그사이 완료, 해제, 일시정지, 교체된 골은 다시 걸지 않습니다. 확실하지 않으면 걸지 않고 원문과 명령을 대화와 `/handoff-status`에 보여 줍니다. 골을 읽거나 보관할 수 없으면 대화를 비우지 않고 압축해 골을 유지합니다. 인계로 턴을 끝내는 동안에는 골의 "계속하라"는 응답을 보류하며, Claude Code가 그 응답과 합친 다른 Stop 훅의 차단도 함께 보류됩니다. 그 훅은 새 세션에서 다시 적용됩니다.
+
+**자동 압축.** Claude Code의 자동 압축이 임계값보다 늦게 일어나야 인계가 됩니다. 1M 토큰 모델은 기본값에서 약 367,000토큰에 압축하므로(v2.1.358 실측) 40%보다 빠릅니다. 500,000토큰으로 옮기려면 `~/.claude/settings.json`에 `"autoCompactWindow": 533000`을 넣고 새 세션을 시작하세요.
 
 #### 옵션
 

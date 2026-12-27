@@ -15,7 +15,32 @@ type WireOptions = {
   commands?: string[]
   clear?: ClearAnswer
   compact?: () => unknown
+  // The conversation's transcript; the test appends to it as the engine would
+  transcript?: string[]
+  // The Herdr terminal's parent, `undefined` outside Herdr, or `broken` where hc fails
+  parent?: string | null | 'broken'
+  // What /goal does: sets the goal, does nothing, or is refused this many times
+  goal?: 'sets' | 'nothing' | number
+  // Where the store cannot be written
+  readOnly?: boolean
+  // Where the transcript cannot be read
+  unreadable?: boolean
+  // How long hc takes to answer
+  hcMs?: number
+  // What a prompt of the user's that runs a command is refused with
+  refuseCommands?: string
+  // What the store holds from earlier sessions
+  stored?: Record<string, unknown>
 }
+
+const HOME = '/home/me'
+const HC = `${HOME}/.local/bin/hc`
+
+// A goal_status record, as the transcript holds it
+const goalRow = (condition: string, status: Record<string, unknown> = { met: false, sentinel: true }) =>
+  JSON.stringify({ isSidechain: false, attachment: { type: 'goal_status', condition, ...status }, type: 'attachment' })
+const pausedRow = (timestamp: string) =>
+  JSON.stringify({ isSidechain: false, type: 'system', subtype: 'informational', content: 'Goal paused · an error', timestamp })
 
 const SUMMARY = { role: 'assistant' as const, text: 'The notes are in HANDOFF.md; next: Phase C', toolUses: [] }
 
@@ -27,6 +52,15 @@ function wire($: Engine, on: On, context: Context, options: WireOptions = {}) {
   const received: { text: string; context: readonly string[] }[] = []
   const clears: string[] = []
   const logged: string[] = []
+  const goals: string[] = []
+  const hcCalls: string[][] = []
+  const hcWaits: (() => void)[] = []
+  const store: Record<string, { value: any; version: number }> = {}
+  for (const [key, value] of Object.entries(options.stored ?? {})) store[key] = { value, version: 1 }
+  const read = { fails: options.unreadable === true }
+  const programs: string[] = []
+  const transcript = options.transcript ?? []
+  let refusals = typeof options.goal === 'number' ? options.goal : 0
   const compactions: (string | undefined)[] = []
   const clock = mock.clock(on)
   on('session.usage', () => ({
@@ -39,11 +73,59 @@ function wire($: Engine, on: On, context: Context, options: WireOptions = {}) {
   on('session.turns', () => ({ value: 1 }))
   on('session.cwd', () => ({ value: '/work' }))
   on('session.root', () => ({ value: '/work' }))
-  on('command.register', () => ({ value: undefined }))
+  const registered: { name: string; immediate?: boolean }[] = []
+  on('command.register', ($, e) => {
+    registered.push(e as never)
+    return { value: undefined }
+  })
   on('command.list', () => ({
     value: commands.map((name) => ({ name, description: '', source: 'user' as const })),
   }))
+  on('session.id', () => ({ value: 's1' }))
+  on('session.info', () => ({ value: { transcriptPath: '/t/s1.jsonl' } }) as never)
+  on('env.get', ($, e) => ({ value: { HOME, HC_TERMINAL_ID: options.parent === undefined ? undefined : 't1' }[e.name] }) as never)
+  on('process.run', async ($, e) => {
+    programs.push(e.argv[0])
+    const done = (stdout: string, exitCode = 0) =>
+      ({ value: { exitCode, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }) as never
+    if (e.argv[0] !== HC) throw new Error('ENOENT')
+    hcCalls.push([...e.argv])
+    if (options.hcMs) await new Promise<void>((resolve) => hcWaits.push(resolve))
+    return options.parent === 'broken' ? done('', 1) : done(JSON.stringify({ address: 't1', parent: options.parent }))
+  })
+  // The transcript, in bytes, with a character cut at a range's edge as the engine gives it
+  const bytes = () => new TextEncoder().encode(transcript.join('\n') + (transcript.length ? '\n' : ''))
+  on('fs.stat', () => {
+    if (read.fails) throw new Error('EACCES')
+    return { value: { size: bytes().length, version: 1 } } as never
+  })
+  on('fs.read', ($, e) => {
+    if (read.fails) throw new Error('EACCES')
+    const { offset = 0, length = 1e9 } = e as { offset?: number; length?: number }
+    if (Math.min(length, bytes().length) > 4 * 1024 * 1024) throw new Error('over 4 MiB')
+    return { value: new TextDecoder().decode(bytes().slice(offset, offset + length)) } as never
+  })
+  on('store.keys', () => ({ value: Object.keys(store) }) as never)
+  on('store.get', ($, e) => ({ value: store[e.key]?.value, version: store[e.key]?.version ?? 0 }) as never)
+  on('store.delete', ($, e) => {
+    delete store[e.key]
+    return { value: undefined } as never
+  })
+  on('store.set', ($, e) => {
+    if (options.readOnly) throw new Error('EACCES')
+    const version = store[e.key]?.version ?? 0
+    const { ifVersion } = e as { ifVersion?: number }
+    if (ifVersion !== undefined && ifVersion !== version) return { value: { isSet: false, version } } as never
+    store[e.key] = { value: e.value, version: version + 1 }
+    return { value: { isSet: true, version: version + 1 } } as never
+  })
   on('command.run', ($, e) => {
+    if (e.command === 'goal') {
+      goals.push(e.args)
+      if (refusals-- > 0) throw new Error('not now')
+      if (options.goal !== 'nothing') transcript.push(goalRow(e.args.trim()))
+      return { text: '' }
+    }
     if (e.command !== 'clear') return { text: '' }
     clears.push(e.command)
     if (clear === 'refused') throw new Error('clear is not available here')
@@ -53,6 +135,7 @@ function wire($: Engine, on: On, context: Context, options: WireOptions = {}) {
   // The mod's own prompts are submitted; the user's are received, with what rode on them
   on('prompt.submit', ($, e) => {
     if (e.origin?.kind === 'plugin' || e.origin === undefined) submitted.push(e.text)
+    else if (options.refuseCommands && e.command) return { drop: options.refuseCommands } as never
     else received.push({ text: e.text, context: e.context ?? [] })
     return { text: e.text, origin: e.origin }
   })
@@ -71,7 +154,7 @@ function wire($: Engine, on: On, context: Context, options: WireOptions = {}) {
     logged.push(e.text)
     return { value: undefined }
   })
-  return { submitted, received, clears, logged, compactions, clock }
+  return { submitted, received, clears, logged, compactions, clock, goals, hcCalls, hcWaits, store, read, programs, registered, transcript }
 }
 
 const TERMINAL = { surface: 'terminal', isInteractive: true, cwd: '/work' } as const
@@ -157,9 +240,12 @@ test('in the fresh session the threshold counts again from scratch', async ($, o
   expect(submitted.length).toBe(2)
 
   // 41% is past the threshold; the step from the last hand-off (45 + 5) does not hold here
-  context.percent = 41
+  context.percent = 3
   await $.turn.start({ turnId: 't3', text: submitted[1] })
   await $.turn.complete(turn('t3'))
+  context.percent = 41
+  await $.turn.start({ turnId: 't4', text: 'go on' })
+  await $.turn.complete(turn('t4'))
   expect(submitted.length).toBe(3)
   expect(submitted[2]).toContain('41% full, past the 40%')
 })
@@ -470,4 +556,634 @@ test('/handoff-off stops the automatic hand-off and /handoff-on starts it again'
   await $.turn.complete(turn('t3'))
   await clock.advance(300)
   expect(clears.length).toBe(1)
+})
+
+// ---- The threshold inside a turn ----
+
+const call = ($: Engine, tool: string, input: Record<string, unknown> = {}) =>
+  ($.tool.call as (input: object) => Promise<{ deny?: string }>)({ tool, tool_use_id: 'u', ...input })
+const bash = ($: Engine) => call($, 'Bash', { command: 'make' })
+
+// A session in a turn, past the threshold, with the tools beneath the mod counted
+async function working($: Engine, on: On, options: WireOptions & { percent?: number } = {}) {
+  const context = { percent: options.percent ?? 41 }
+  const ran: string[] = []
+  const wired = wire($, on, context, options)
+  on('tool.call', ($, e) => {
+    ran.push(e.tool)
+    return { result: 'ok' } as never
+  })
+  await $.session.start(TERMINAL)
+  await $.turn.start({ turnId: 't1', text: 'fix the build' })
+  return { ...wired, context, ran }
+}
+
+const say = ($: Engine, text: string) =>
+  $.prompt.submit({ text, origin: { kind: 'composer' }, wait: false, turnId: 't1' } as never)
+
+test('past the threshold the first tool call is denied, three more run, then the turn has to end', async ($, on) => {
+  const { ran, clock, submitted } = await working($, on, { parent: null })
+  const first = await bash($)
+  expect(first.deny).toContain('[context-handoff-cli] The context window is 41% full')
+  expect(first.deny).toContain('at most 3 more tool calls')
+  // Calls of the same answer came before the model read that
+  expect((await bash($)).deny).toBeDefined()
+  expect(ran.length).toBe(0)
+
+  await clock.advance(2000)
+  for (let i = 0; i < 3; i++) expect((await bash($)).deny).toBeUndefined()
+  expect((await bash($)).deny).toBeDefined()
+  // Notes are not counted
+  expect((await call($, 'Edit', { file_path: '/work/PROGRESS.md' })).deny).toBeUndefined()
+  expect((await call($, 'Edit', { file_path: '/work/main.ts' })).deny).toBeDefined()
+  expect(ran).toEqual(['Bash', 'Bash', 'Bash', 'Edit'])
+
+  // The turn ends: the notes are asked for in a turn of their own
+  await $.turn.complete(turn('t1'))
+  expect(submitted.length).toBe(1)
+  expect(submitted[0]).toContain('[context-handoff-cli] The context window is 41% full, past the 40%')
+
+  // That turn may write notes, and start nothing
+  await $.turn.start({ turnId: 't2', text: submitted[0] })
+  expect((await call($, 'Write', { file_path: '/work/HANDOFF.md' })).deny).toBeUndefined()
+  expect((await bash($)).deny).toBeUndefined()
+  expect((await call($, 'Agent', { prompt: 'more' })).deny).toContain('only records the hand-off')
+  expect((await call($, 'Write', { file_path: '/work/main.ts' })).deny).toBeDefined()
+})
+
+test('below the threshold, in a subagent, with the hand-off off, or in a turn that ends the session no call is denied', async ($, on) => {
+  const { context } = await working($, on, { parent: null, percent: 39 })
+  expect((await bash($)).deny).toBeUndefined()
+  context.percent = 45
+  expect((await call($, 'Bash', { command: 'make', agentId: 'a1' })).deny).toBeUndefined()
+  await $.command.run({ command: 'handoff-off' })
+  expect((await bash($)).deny).toBeUndefined()
+  await $.command.run({ command: 'handoff-on' })
+  await $.turn.complete(turn('t1', 'aborted'))
+  await $.prompt.submit({ text: '세션 종료해줘', origin: { kind: 'composer' }, wait: false })
+  await $.turn.start({ turnId: 't2', text: '세션 종료해줘' })
+  expect((await bash($)).deny).toBeUndefined()
+})
+
+test('a worker of another terminal is not stopped inside its turn, and hands off after it as before', async ($, on) => {
+  const { submitted, hcCalls } = await working($, on, { parent: 't9' })
+  expect((await bash($)).deny).toBeUndefined()
+  expect((await bash($)).deny).toBeUndefined()
+  expect(hcCalls).toEqual([[HC, 'get', '--json', 't1']])
+  await $.turn.complete(turn('t1'))
+  expect(submitted.length).toBe(1)
+})
+
+test('where Herdr cannot be asked nothing is denied, and it is asked once a turn', async ($, on) => {
+  const { hcCalls } = await working($, on, { parent: 'broken' })
+  expect((await bash($)).deny).toBeUndefined()
+  expect((await bash($)).deny).toBeUndefined()
+  expect(hcCalls.length).toBe(1)
+})
+
+test('outside Herdr the session is its own lead', async ($, on) => {
+  await working($, on)
+  expect((await bash($)).deny).toBeDefined()
+})
+
+test("the user's message gives the turn back; a worker's report does not", async ($, on) => {
+  const { context, submitted, clock } = await working($, on, { parent: null })
+  await bash($)
+  await say($, '<hc from="t7 reviewer">done</hc>')
+  expect((await bash($)).deny).toBeDefined()
+  await say($, 'wait, look at this first')
+  expect((await bash($)).deny).toBeUndefined()
+  // Five points on it is asked again; the third time it was put off is the last
+  for (const percent of [46, 51]) {
+    context.percent = percent
+    await clock.advance(2000)
+    expect((await bash($)).deny).toBeDefined()
+    await say($, 'not yet')
+    expect((await bash($)).deny).toBeUndefined()
+  }
+  context.percent = 57
+  expect((await bash($)).deny).toBeUndefined()
+  // The end of a turn still hands off
+  await $.turn.complete(turn('t1'))
+  expect(submitted.length).toBe(1)
+})
+
+test('a compaction below the threshold ends the hold, and the count starts over', async ($, on) => {
+  const { context, submitted } = await working($, on, { parent: null })
+  await bash($)
+  context.percent = 6
+  expect((await bash($)).deny).toBeUndefined()
+  context.percent = 41
+  expect((await bash($)).deny).toBeDefined()
+  context.percent = 6
+  await $.turn.complete(turn('t1'))
+  expect(submitted.length).toBe(0)
+})
+
+test('after twelve denied calls the turn goes on', async ($, on) => {
+  const { logged } = await working($, on, { parent: null })
+  for (let i = 0; i < 12; i++) expect((await bash($)).deny).toBeDefined()
+  expect((await bash($)).deny).toBeUndefined()
+  expect((await bash($)).deny).toBeUndefined()
+  expect(logged.at(-1)).toContain('put off: the turn went on after 12 denied calls')
+})
+
+test('an interrupted hold is put off', async ($, on) => {
+  const { submitted, logged } = await working($, on, { parent: null })
+  await bash($)
+  await $.turn.complete(turn('t1', 'aborted'))
+  expect(submitted.length).toBe(0)
+  expect(logged.at(-1)).toContain('put off: the turn was interrupted')
+})
+
+// ---- The goal ----
+
+const GOAL = 'All tests pass\n\n  and "quotes", $HOME, `ticks` 한글 stay  \nor stop after 20 turns'
+const blockOf = (condition: string) => ({ block: `[${condition}]: not yet`, stopReason: 'not yet' })
+const stop = ($: Engine) => $.classic.Stop({ stop_hook_active: false } as never) as Promise<{ block?: string }>
+
+// From the denied call to the end of the hand-off turn, the goal blocking every Stop
+async function handOffGoal($: Engine, on: On, options: WireOptions = {}) {
+  on('classic.Stop', () => blockOf(GOAL) as never)
+  const wired = await working($, on, { parent: null, transcript: [goalRow(GOAL)], ...options })
+  await bash($)
+  expect((await stop($)).block).toBeUndefined()
+  await $.turn.complete(turn('t1'))
+  await $.turn.start({ turnId: 't2', text: wired.submitted[0] })
+  expect((await stop($)).block).toBeUndefined()
+  await $.turn.complete(turn('t2'))
+  return wired
+}
+
+// The /clear, and the fresh session's transcript
+async function freshSession($: Engine, wired: Awaited<ReturnType<typeof working>>) {
+  await wired.clock.advance(300)
+  expect(wired.clears.length).toBe(1)
+  wired.transcript.length = 0
+  wired.context.percent = 3
+  await cleared($)
+}
+
+type Wired = Awaited<ReturnType<typeof working>>
+const records = (wired: Wired) => Object.values(wired.store).map(({ value }) => value)
+
+test('an active goal is kept in a file and set again once, word for word, after the first turn of the fresh session', async ($, on) => {
+  const wired = await handOffGoal($, on)
+  const { submitted, goals, store, clock, logged, programs } = wired
+  expect(submitted[0]).toContain('The active /goal is kept')
+  expect(Object.keys(store)).toEqual(['goal:s1:0'])
+  expect(records(wired)[0]).toEqual({ state: 'held', from: 's1', at: 0, cwd: '/work', condition: GOAL })
+  // Nothing but Herdr's own command is run
+  expect(programs.filter((name) => name !== 'hc' && name !== HC)).toEqual([])
+
+  await freshSession($, wired)
+  expect(submitted[1]).toContain('[context-handoff-cli] This is a fresh session:')
+  expect(submitted[1]).toContain('set again, word for word, as soon as this turn ends')
+  await clock.advance(60000)
+  expect(goals).toEqual([])
+
+  await $.turn.start({ turnId: 't3', text: submitted[1] })
+  await $.turn.complete(turn('t3'))
+  await clock.advance(300)
+  expect(goals).toEqual([GOAL])
+  await clock.advance(500)
+  expect(store).toEqual({})
+  expect(logged.at(-1)).toContain('set again, word for word')
+
+  // Later turns set nothing more
+  await $.turn.start({ turnId: 't4', text: 'go' })
+  await $.turn.complete(turn('t4'))
+  await clock.advance(60000)
+  expect(goals.length).toBe(1)
+})
+
+test('a goal blocks as usual while no hand-off is due, and other hooks keep their block', async ($, on) => {
+  let block: object = blockOf(GOAL)
+  on('classic.Stop', () => block as never)
+  const { context } = await working($, on, { parent: null, percent: 20, transcript: [goalRow(GOAL)] })
+  expect((await stop($)).block).toContain('not yet')
+  context.percent = 42
+  block = { block: 'tests fail' }
+  expect((await stop($)).block).toBe('tests fail')
+  block = blockOf('another prompt hook')
+  expect((await stop($)).block).toContain('another prompt hook')
+  // A goal's loop without tool calls is stopped here
+  block = blockOf(GOAL)
+  expect((await stop($)).block).toBeUndefined()
+  expect(await status($)).toContain('Phase: holding')
+})
+
+test('a worker with a goal keeps it blocking', async ($, on) => {
+  on('classic.Stop', () => blockOf(GOAL) as never)
+  await working($, on, { parent: 't9', transcript: [goalRow(GOAL)] })
+  expect((await stop($)).block).toContain('not yet')
+})
+
+for (const [name, end] of [
+  ['met', { met: true, reason: 'done' }],
+  ['cleared', { met: true, sentinel: true }],
+] as const) {
+  test(`a goal ${name} during the hand-off is not carried`, async ($, on) => {
+    const transcript = [goalRow(GOAL)]
+    const wired = await working($, on, { parent: null, transcript })
+    await bash($)
+    transcript.push(goalRow(GOAL, end))
+    await $.turn.complete(turn('t1'))
+    await $.turn.start({ turnId: 't2', text: wired.submitted[0] })
+    await $.turn.complete(turn('t2'))
+    await freshSession($, wired)
+    expect(wired.submitted[1]).toContain('continue from the recorded next step')
+    await $.turn.start({ turnId: 't3', text: wired.submitted[1] })
+    await $.turn.complete(turn('t3'))
+    await wired.clock.advance(60000)
+    expect(wired.goals).toEqual([])
+    expect(wired.store).toEqual({})
+  })
+}
+
+test('a paused goal is shown and not carried, though the /handoff-now turn takes it up again', async ($, on) => {
+  const transcript = [goalRow(GOAL)]
+  const wired = await working($, on, { parent: null, percent: 20, transcript })
+  transcript.push(pausedRow('2999-01-01T00:00:00Z'))
+  await $.turn.complete(turn('t1', 'error'))
+  await $.prompt.submit(HANDOFF_NOW)
+  transcript.push(goalRow(GOAL, { met: false }))
+  await $.turn.start({ turnId: 't2', text: 'the skill' })
+  await $.turn.complete(turn('t2'))
+  await freshSession($, wired)
+  await $.turn.start({ turnId: 't3', text: wired.submitted[0] })
+  await $.turn.complete(turn('t3'))
+  await wired.clock.advance(60000)
+  expect(wired.goals).toEqual([])
+  expect(wired.logged.join('\n')).toContain(`it was paused, so it is not set again). To set it again, send:\n/goal ${GOAL}`)
+})
+
+test('a goal a later turn took up again after a pause is carried', async ($, on) => {
+  const wired = await handOffGoal($, on, { transcript: [goalRow(GOAL), pausedRow('1960-01-01T00:00:00Z')] })
+  expect(records(wired).length).toBe(1)
+})
+
+// The goal's text and command reach the user, and nothing is set later
+async function shown($: Engine, wired: Awaited<ReturnType<typeof working>>, why: string) {
+  await wired.clock.advance(60000)
+  expect(wired.logged.join('\n')).toContain(why)
+  expect(wired.logged.join('\n')).toContain(`/goal ${GOAL}`)
+  expect(await status($)).toContain(`/goal ${GOAL}`)
+  expect(records(wired).map(({ state }) => state)).toEqual(['lost'])
+}
+
+async function firstTurn($: Engine, wired: Awaited<ReturnType<typeof working>>, reason: 'answer' | 'aborted' | 'error' = 'answer') {
+  await $.turn.start({ turnId: 't3', text: wired.submitted[1] })
+  await $.turn.complete(turn('t3', reason))
+}
+
+test('a /goal that is refused is tried again, then shown', async ($, on) => {
+  const wired = await handOffGoal($, on, { goal: 9 })
+  await freshSession($, wired)
+  await firstTurn($, wired)
+  await shown($, wired, '/goal was refused: ')
+  expect(wired.goals.length).toBe(3)
+})
+
+test('a /goal refused once is set at the next try', async ($, on) => {
+  const wired = await handOffGoal($, on, { goal: 1 })
+  await freshSession($, wired)
+  await firstTurn($, wired)
+  await wired.clock.advance(60000)
+  expect(wired.goals.length).toBe(2)
+  expect(wired.logged.at(-1)).toContain('set again, word for word')
+})
+
+test('a /goal that sets nothing is shown and not sent twice', async ($, on) => {
+  const wired = await handOffGoal($, on, { goal: 'nothing' })
+  await freshSession($, wired)
+  await firstTurn($, wired)
+  await shown($, wired, 'the transcript does not show the goal')
+  expect(wired.goals.length).toBe(1)
+})
+
+test('an interrupted first turn sets nothing and shows the goal; one that failed waits for the next', async ($, on) => {
+  const wired = await handOffGoal($, on)
+  await freshSession($, wired)
+  await firstTurn($, wired, 'error')
+  await wired.clock.advance(60000)
+  expect(wired.goals).toEqual([])
+  await $.turn.start({ turnId: 't4', text: 'go on' })
+  await $.turn.complete(turn('t4', 'aborted'))
+  await shown($, wired, 'interrupted')
+  expect(wired.goals).toEqual([])
+})
+
+test("the user's own /goal, or another goal in the fresh session, wins", async ($, on) => {
+  const wired = await handOffGoal($, on)
+  await freshSession($, wired)
+  wired.transcript.push(goalRow('something else'))
+  await firstTurn($, wired)
+  await shown($, wired, 'already has another goal')
+  expect(wired.goals).toEqual([])
+})
+
+test("the user's /goal typed in the first turn takes the place of the kept one", async ($, on) => {
+  const wired = await handOffGoal($, on)
+  await freshSession($, wired)
+  await $.command.run({ command: 'goal', args: 'something else', origin: { kind: 'composer' } } as never)
+  await firstTurn($, wired)
+  await shown($, wired, 'the user set another goal')
+  expect(wired.goals).toEqual(['something else'])
+})
+
+test('a goal that cannot be stored is not cleared away: the conversation is compacted, which keeps it', async ($, on) => {
+  const wired = await handOffGoal($, on, { readOnly: true })
+  await wired.clock.advance(300)
+  expect(wired.clears.length).toBe(0)
+  expect(wired.compactions.length).toBe(1)
+  expect(wired.submitted[1]).toContain('The context was compacted after a hand-off')
+  expect(wired.submitted[1]).not.toContain('/goal')
+})
+
+test('when /clear fails, the compaction keeps the goal and nothing sets it twice', async ($, on) => {
+  const wired = await handOffGoal($, on, { clear: 'refused' })
+  await wired.clock.advance(20000)
+  expect(wired.compactions.length).toBe(1)
+  await firstTurn($, wired)
+  await wired.clock.advance(60000)
+  expect(wired.goals).toEqual([])
+  expect(wired.store).toEqual({})
+})
+
+// ---- What an independent review found ----
+
+const goalCommand = ($: Engine, args: string) =>
+  $.command.run({ command: 'goal', args, origin: { kind: 'composer' } } as never)
+
+test('without /goal a transcript that cannot be read does not hold /clear up, and nothing of the system is needed', async ($, on) => {
+  const { submitted, clears, compactions, clock, programs } = wire($, on, { percent: 45 }, { unreadable: true })
+  await handOff($, submitted)
+  await clock.advance(300)
+  expect(clears.length).toBe(1)
+  expect(compactions.length).toBe(0)
+  expect(programs).toEqual([])
+})
+
+test('with a goal seen here, a transcript that cannot be read leads to the compaction, which keeps it', async ($, on) => {
+  const wired = await working($, on, { parent: null, percent: 20, unreadable: true })
+  await goalCommand($, GOAL)
+  wired.context.percent = 42
+  await $.turn.complete(turn('t1'))
+  await $.turn.start({ turnId: 't2', text: wired.submitted[0] })
+  await $.turn.complete(turn('t2'))
+  await wired.clock.advance(300)
+  expect(wired.clears.length).toBe(0)
+  expect(wired.compactions.length).toBe(1)
+})
+
+test('a goal far back in a long transcript is found whole', async ($, on) => {
+  const filler = JSON.stringify({ type: 'assistant', message: '한글 '.repeat(30000) })
+  const far = Array.from({ length: 60 }, () => filler)
+  const transcript = [...far.slice(0, 7), goalRow(GOAL), ...far]
+  const wired = await handOffGoal($, on, { transcript })
+  expect(records(wired).map(({ condition }) => condition)).toEqual([GOAL])
+})
+
+test('a first turn past the threshold is not held, sets the goal, and the next hand-off waits for the step', async ($, on) => {
+  const wired = await handOffGoal($, on)
+  await wired.clock.advance(300)
+  wired.transcript.length = 0
+  wired.context.percent = 42
+  await cleared($)
+  await $.turn.start({ turnId: 't3', text: wired.submitted[1] })
+  expect((await call($, 'Read', { file_path: '/work/HANDOFF.md' })).deny).toBeUndefined()
+  expect((await bash($)).deny).toBeUndefined()
+  wired.context.percent = 43
+  await $.turn.complete(turn('t3'))
+  await wired.clock.advance(1000)
+  expect(wired.goals).toEqual([GOAL])
+  expect(await status($)).toContain('Phase: idle')
+  expect(wired.logged.filter((text) => text.includes('the fresh session starts at 43%')).length).toBe(1)
+
+  // The goal goes on: no hand-off, and its block stays, until five more points
+  await $.turn.start({ turnId: 't4', text: 'goal' })
+  expect((await bash($)).deny).toBeUndefined()
+  expect((await stop($)).block).toContain('not yet')
+  wired.context.percent = 48
+  expect((await bash($)).deny).toBeDefined()
+})
+
+test('a fresh session that is full from its start does not hand off again and again', async ($, on) => {
+  const context = { percent: 45 }
+  const { submitted, clock } = wire($, on, context)
+  await handOff($, submitted)
+  await clock.advance(300)
+  await cleared($)
+  await $.turn.start({ turnId: 't3', text: submitted[1] })
+  await $.turn.complete(turn('t3'))
+  expect(submitted.length).toBe(2)
+  context.percent = 50
+  await $.turn.start({ turnId: 't4', text: 'go' })
+  await $.turn.complete(turn('t4'))
+  expect(submitted.length).toBe(3)
+})
+
+test('a hold whose turn never reported its end is over when the next turn starts', async ($, on) => {
+  await working($, on, { parent: null })
+  await bash($)
+  await $.turn.start({ turnId: 't2', text: 'next' })
+  expect(await status($)).toContain('Phase: idle')
+  expect((await bash($)).deny).toBeUndefined()
+})
+
+test('a /clear that comes after the wait still brings the notes and the goal over', async ($, on) => {
+  const wired = await handOffGoal($, on, { compact: () => ({ skip: 'busy' }) })
+  await wired.clock.advance(300)
+  await wired.clock.advance(5000)
+  wired.transcript.length = 0
+  wired.context.percent = 3
+  await cleared($)
+  expect(wired.submitted.at(-1)).toContain('This is a fresh session')
+  expect(wired.submitted.at(-1)).toContain('set again, word for word')
+  await $.turn.start({ turnId: 't3', text: wired.submitted.at(-1)! })
+  await $.turn.complete(turn('t3'))
+  await wired.clock.advance(1000)
+  expect(wired.goals).toEqual([GOAL])
+  expect(wired.logged.join('\n')).not.toContain('still set')
+})
+
+test('the same after the hand-off was given up, with the fallback off', { options: { fallback: 'none' } }, async ($, on) => {
+  const wired = await handOffGoal($, on)
+  await wired.clock.advance(5300)
+  expect(wired.logged.at(-1)).toContain('gave up')
+  expect(wired.logged.join('\n')).not.toContain('still set')
+  wired.transcript.length = 0
+  wired.context.percent = 3
+  await cleared($)
+  await $.turn.start({ turnId: 't3', text: wired.submitted.at(-1)! })
+  await $.turn.complete(turn('t3'))
+  await wired.clock.advance(1000)
+  expect(wired.goals).toEqual([GOAL])
+})
+
+test("the user's /clear during the notes shows the goal it dropped", async ($, on) => {
+  on('classic.Stop', () => blockOf(GOAL) as never)
+  const wired = await working($, on, { parent: null, transcript: [goalRow(GOAL)] })
+  await bash($)
+  await $.turn.complete(turn('t1'))
+  await $.turn.start({ turnId: 't2', text: wired.submitted[0] })
+  await $.command.run({ command: 'clear', origin: { kind: 'composer' } } as never)
+  await cleared($)
+  const said = wired.logged.join('\n')
+  expect(said).toContain(`/goal ${GOAL}`)
+  expect(said).not.toContain('still set')
+  expect(wired.submitted.length).toBe(1)
+})
+
+test('a /clear that fails leaves the goal, and only then is it called still set', { options: { fallback: 'none' } }, async ($, on) => {
+  const wired = await handOffGoal($, on, { clear: 'refused' })
+  await wired.clock.advance(20000)
+  expect(wired.logged.at(-1)).toContain('still set')
+})
+
+test('a goal cleared by the user while /clear is on its way does not come back', async ($, on) => {
+  const wired = await handOffGoal($, on, { goal: 'nothing' })
+  await goalCommand($, 'clear')
+  await freshSession($, wired)
+  await firstTurn($, wired)
+  await wired.clock.advance(60000)
+  expect(wired.goals).toEqual(['clear'])
+  expect(wired.store).toEqual({})
+  expect(wired.submitted[1]).not.toContain('/goal')
+})
+
+for (const [name, row, said] of [
+  ['met', goalRow(GOAL, { met: true }), false],
+  ['paused', pausedRow('2999-01-01T00:00:00Z'), true],
+  ['replaced', goalRow('another goal'), true],
+] as const) {
+  test(`a goal ${name} after it was put aside is not set again`, async ($, on) => {
+    const wired = await handOffGoal($, on)
+    await wired.clock.advance(300)
+    await $.turn.start({ turnId: 'late', text: 'one more thing' })
+    wired.transcript.push(row)
+    await cleared($)
+    wired.transcript.length = 0
+    wired.context.percent = 3
+    await firstTurn($, wired)
+    await wired.clock.advance(60000)
+    expect(wired.goals).toEqual([])
+    expect(wired.logged.join('\n').includes('To set it again')).toBe(said)
+  })
+}
+
+test('where the old transcript cannot be read at the end, the goal is shown and not set', async ($, on) => {
+  const wired = await handOffGoal($, on)
+  await wired.clock.advance(300)
+  wired.read.fails = true
+  await cleared($)
+  wired.read.fails = false
+  wired.transcript.length = 0
+  wired.context.percent = 3
+  await firstTurn($, wired)
+  await shown($, wired, 'could not be read again')
+  expect(wired.goals).toEqual([])
+})
+
+test('a paused goal stays paused where only skill.prompt reaches the mod', async ($, on) => {
+  const transcript = [goalRow(GOAL)]
+  const wired = await working($, on, { parent: null, percent: 20, transcript })
+  await wired.clock.advance(1000)
+  transcript.push(pausedRow('1970-01-01T00:00:01Z'))
+  await $.turn.complete(turn('t1', 'error'))
+  await wired.clock.advance(1000)
+  await $.turn.start({ turnId: 't2', text: 'the skill' })
+  await $.skill.prompt({ skill: 'context-handoff-cli:handoff-now', args: '', text: 'the skill' } as never)
+  await $.turn.complete(turn('t2'))
+  await freshSession($, wired)
+  await firstTurn($, { ...wired, submitted: ['', wired.submitted[0]] })
+  await wired.clock.advance(60000)
+  expect(wired.goals).toEqual([])
+  expect(wired.logged.join('\n')).toContain('it was paused')
+})
+
+test('a goal paused in a turn that slipped in before /clear is not carried', async ($, on) => {
+  const wired = await handOffGoal($, on)
+  await wired.clock.advance(100)
+  await $.turn.start({ turnId: 'slip', text: 'wait' })
+  wired.transcript.push(pausedRow('1970-01-01T00:00:01Z'))
+  await $.turn.complete(turn('slip'))
+  await wired.clock.advance(2000)
+  await $.turn.start({ turnId: 't9', text: wired.submitted[1] })
+  await $.turn.complete(turn('t9'))
+  await wired.clock.advance(300)
+  await cleared($)
+  wired.transcript.length = 0
+  await $.turn.start({ turnId: 't10', text: wired.submitted[2] })
+  await $.turn.complete(turn('t10'))
+  await wired.clock.advance(60000)
+  expect(wired.goals).toEqual([])
+})
+
+test('a paused goal the user took up again is carried, though a /handoff-now was refused in between', async ($, on) => {
+  const transcript = [goalRow(GOAL), pausedRow('1970-01-01T00:00:01Z')]
+  const wired = await working($, on, { parent: null, percent: 20, transcript, refuseCommands: 'not now' })
+  await $.turn.complete(turn('t1', 'error'))
+  await $.prompt.submit(HANDOFF_NOW)
+  await wired.clock.advance(5000)
+  await $.turn.start({ turnId: 't2', text: 'go on' })
+  wired.context.percent = 45
+  await $.turn.complete(turn('t2'))
+  await $.turn.start({ turnId: 't3', text: wired.submitted[0] })
+  await $.turn.complete(turn('t3'))
+  expect(records(wired).map(({ condition }) => condition)).toEqual([GOAL])
+})
+
+test('the tool calls of one answer wait for the same reply from Herdr', async ($, on) => {
+  const { hcWaits, hcCalls, ran } = await working($, on, { parent: null, hcMs: 100 })
+  const calls = [bash($), bash($), bash($)]
+  while (hcWaits.length === 0) await Promise.resolve()
+  for (const answer of hcWaits) answer()
+  for (const { deny } of await Promise.all(calls)) expect(deny).toBeDefined()
+  expect(hcCalls.length).toBe(1)
+  expect(ran).toEqual([])
+})
+
+test('after notes were read first, the calls of the answer denied later are not counted either', async ($, on) => {
+  const { clock, ran } = await working($, on, { parent: null })
+  expect((await call($, 'Read', { file_path: '/work/PROGRESS.md' })).deny).toBeUndefined()
+  await clock.advance(2000)
+  expect((await bash($)).deny).toBeDefined()
+  expect((await bash($)).deny).toBeDefined()
+  expect(ran).toEqual(['Read'])
+})
+
+test('a source file without an ending is no notes file', async ($, on) => {
+  await working($, on, { parent: null })
+  expect((await call($, 'Edit', { file_path: '/work/Makefile' })).deny).toBeDefined()
+  expect((await call($, 'Edit', { file_path: '/work/CHANGELOG' })).deny).toBeUndefined()
+  expect((await call($, 'Edit', { file_path: 'C:\\work\\PROGRESS.md' })).deny).toBeUndefined()
+})
+
+test('/handoff-off runs inside the turn and ends the hold', async ($, on) => {
+  const { registered } = await working($, on, { parent: null })
+  expect(registered.map(({ immediate }) => immediate)).toEqual([true, true, true])
+  await bash($)
+  await $.command.run({ command: 'handoff-off' })
+  expect((await bash($)).deny).toBeUndefined()
+  expect(await status($)).toContain('Phase: idle')
+})
+
+test('a goal left by a session that closed too early is shown once in its folder', async ($, on) => {
+  const at = -60 * 60 * 1000
+  const { logged, goals, clock } = wire($, on, { percent: 3 }, {
+    stored: {
+      'goal:old:1': { state: 'cleared', from: 'old', at, cwd: '/work', condition: GOAL },
+      'goal:other:1': { state: 'cleared', from: 'other', at, cwd: '/elsewhere', condition: 'not here' },
+      'goal:now:1': { state: 'cleared', from: 'now', at: -1000, cwd: '/work', condition: 'on its way' },
+    },
+  })
+  await $.session.start(TERMINAL)
+  await clock.advance(100)
+  await $.session.start(TERMINAL)
+  await clock.advance(100)
+  expect(logged.filter((text) => text.includes('/goal')).length).toBe(1)
+  expect(logged.join('\n')).toContain(`/goal ${GOAL}`)
+  expect(goals).toEqual([])
 })
