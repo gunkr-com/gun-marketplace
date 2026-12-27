@@ -1,6 +1,6 @@
 {
   "name": "context-handoff-cli",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "For the terminal: past a context threshold, records a hand-off, then starts a fresh session in the same terminal with /clear and continues the work, an active /goal included, from the notes",
   "author": {
     "name": "gunkr-com"

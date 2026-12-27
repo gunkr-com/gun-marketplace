@@ -42,6 +42,8 @@ const SAME_ANSWER_MS = 400
 const MAX_DENIALS = 12
 // How often per conversation a hand-off asked for at a tool call may be put off
 const MAX_PUT_OFFS = 3
+// How many points a fresh session that starts just under the threshold gets before the next hand-off
+const FRESH_ROOM = 5
 // Files a hand-off is written in
 const NOTE_FILE = /\.(md|markdown|mdx|txt|rst|org|json|jsonl|ya?ml|toml)$/i
 // One without an ending, such as CHANGELOG or TODO, but not Makefile
@@ -128,6 +130,8 @@ let turnStartedAt = 0
 let lastTurnStartedAt = 0
 // Whether the fresh session's first context reading is still to come
 let freshStart = false
+// Where the next hand-off may start in a fresh session that started just under the threshold
+let notBefore = null
 // Whether a goal was seen in this process: where the transcript cannot be read, /clear waits only then
 let goalSeen = false
 // The /clear this mod asked for and that has not ended the conversation yet: { carry }. It can come
@@ -515,6 +519,7 @@ function submitResume($, cfg, how = 'fresh') {
   if (!withGoal && carry?.stage === 'held') void dropCarry($)
   ourClear = null
   freshStart = true
+  notBefore = null
   triggeredAt = null
   putOffs = 0
   note($, how === 'fresh' ? 'continuing from the notes in the fresh session' : 'continuing from the notes here')
@@ -809,11 +814,15 @@ async function askTopLevel($) {
 }
 
 // Whether the fresh session is full from its start: then a hand-off would only lead to the next one,
-// so it waits until the context grew by the step
+// so it waits until the context grew by the step. One that starts just under the threshold would pass
+// it in its first turn and hand off with nothing done, again and again, so that one gets some room
 function isFullFromStart($, cfg, percent) {
   if (!freshStart) return false
   freshStart = false
-  if (percent < cfg.threshold) return false
+  if (percent < cfg.threshold) {
+    notBefore = percent + FRESH_ROOM > cfg.threshold ? percent + FRESH_ROOM : null
+    return false
+  }
   triggeredAt = percent
   note($, `the fresh session starts at ${Math.round(percent)}%; the next hand-off waits for ${cfg.step} more points`)
   return true
@@ -834,6 +843,7 @@ async function dueNow($, cfg) {
     return null
   }
   if (putOffs >= MAX_PUT_OFFS) return null
+  if (notBefore !== null && percent < notBefore) return null
   if (triggeredAt !== null && percent < triggeredAt + cfg.step) return null
   if (!(await isTopLevel($))) return null
   return phase === 'idle' ? percent : null
@@ -1122,6 +1132,7 @@ export function register(on, options) {
       putOffs = 0
       return out
     }
+    if (notBefore !== null && percent < notBefore) return out
     if (triggeredAt !== null && percent < triggeredAt + cfg.step) return out
     // The session is ending: nothing is left to carry on
     if (e.turnId === endTurnId) {
@@ -1152,6 +1163,7 @@ export function register(on, options) {
       // The user cleared, or left, before the goal was set again
       if (carry && carry.stage !== 'held') showGoal($, 'the session ended first')
       if (e.reason === 'clear') {
+        notBefore = null
         triggeredAt = null
         putOffs = 0
         if (phase !== 'idle') abandon($, 'the conversation was cleared before the hand-off finished', true)
@@ -1224,6 +1236,7 @@ export function register(on, options) {
   // tool call or turn end past the threshold starts it, however far the last one had got
   on('command.run', { command: 'handoff-on' }, async ($) => {
     sessionAuto = true
+    notBefore = null
     if (phase === 'idle') triggeredAt = null
     putOffs = 0
     note($, 'automatic hand-off on for this conversation')
