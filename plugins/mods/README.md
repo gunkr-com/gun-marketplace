@@ -198,7 +198,7 @@ Each step shows a toast and leaves a dim `context-handoff-cli:` line in the tran
 - If a message you had queued starts before `/clear` runs, it runs here first and the notes are recorded again after it. A message that runs after `/clear` was queued is quoted to the fresh session, which checks what came of it.
 - If the hand-off turn is interrupted or ends in an error, nothing is cleared: the mod gives up, says why, and tries again once the context has grown by another 5 points. A `/clear` of your own while the notes are being written gives the hand-off up too.
 - If `/clear` cannot be run, or runs without starting a fresh session, the mod compacts the conversation down to the notes here instead and continues from them (`fallback`).
-- The threshold counts from scratch in the fresh session. One that starts out past it is not handed off again until it has grown by another 5 points.
+- The threshold counts from scratch in the fresh session. One that starts out past it, or within 5 points under it, is not handed off again until it has grown by another 5 points.
 - A message of yours that asks to end the session (`endPhrases`, the same default as `context-handoff`) starts no hand-off when its turn ends.
 - Outside an interactive terminal session (a `claude -p` run, an SDK host, the Desktop app) the mod does nothing, so a scripted run is never cleared. `/handoff-now` there records the notes and says no fresh session starts.
 
@@ -467,7 +467,7 @@ claude plugin install context-handoff@gun-marketplace --config threshold=50
 - 대기 중이던 메시지가 `/clear` 전에 시작되면 그 메시지를 여기서 먼저 처리하고 기록을 다시 씁니다. `/clear`가 큐에 들어간 뒤 실행된 메시지는 새 세션에 그대로 인용해 주어, 새 세션이 그 결과를 확인합니다.
 - 인계 턴이 중단되거나 오류로 끝나면 대화를 비우지 않습니다. 포기하고 이유를 알린 뒤, 컨텍스트가 5포인트 더 차면 다시 시도합니다. 기록을 쓰는 중에 직접 `/clear`해도 인계를 포기합니다.
 - `/clear`를 실행할 수 없거나, 실행했는데 새 세션이 시작되지 않으면 대신 여기서 대화를 기록 위치만 남기고 압축한 뒤 이어갑니다(`fallback`).
-- 새 세션에서는 임계값을 처음부터 다시 셉니다. 새 세션이 시작부터 임계값을 넘으면 5포인트가 더 찰 때까지 다시 인계하지 않습니다.
+- 새 세션에서는 임계값을 처음부터 다시 셉니다. 새 세션이 시작부터 임계값을 넘거나 5포인트 이내로 가까우면, 5포인트가 더 찰 때까지 다시 인계하지 않습니다.
 - 세션을 끝내자는 메시지(`endPhrases`, 기본값은 `context-handoff`와 같음)는 그 턴이 끝나도 인계를 시작하지 않습니다.
 - 대화형 터미널 세션 밖(`claude -p` 실행, SDK 호스트, 데스크톱 앱)에서는 아무것도 하지 않습니다. 그래서 스크립트로 돌리는 실행이 비워질 일은 없습니다. 거기서 `/handoff-now`를 쓰면 기록만 쓰고 새 세션은 시작되지 않는다고 알립니다.
 

@@ -984,6 +984,30 @@ test('a fresh session that is full from its start does not hand off again and ag
   expect(submitted.length).toBe(3)
 })
 
+test('nor does one that starts just under the threshold and passes it in its first turn', async ($, on) => {
+  const context = { percent: 45 }
+  const { submitted, clock } = wire($, on, context, { parent: null })
+  on('tool.call', () => ({ result: 'ok' }) as never)
+  await handOff($, submitted)
+  await clock.advance(300)
+  await cleared($)
+  context.percent = 39.5
+  await $.turn.start({ turnId: 't3', text: submitted[1] })
+  expect((await bash($)).deny).toBeUndefined()
+  context.percent = 40.5
+  expect((await bash($)).deny).toBeUndefined()
+  await $.turn.complete(turn('t3'))
+  expect(submitted.length).toBe(2)
+  context.percent = 44.4
+  await $.turn.start({ turnId: 't4', text: 'go' })
+  await $.turn.complete(turn('t4'))
+  expect(submitted.length).toBe(2)
+  context.percent = 44.5
+  await $.turn.start({ turnId: 't5', text: 'go' })
+  await $.turn.complete(turn('t5'))
+  expect(submitted.length).toBe(3)
+})
+
 test('a hold whose turn never reported its end is over when the next turn starts', async ($, on) => {
   await working($, on, { parent: null })
   await bash($)
