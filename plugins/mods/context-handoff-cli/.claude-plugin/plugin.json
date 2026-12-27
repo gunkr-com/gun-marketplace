@@ -1,7 +1,7 @@
 {
   "name": "context-handoff-cli",
-  "version": "0.1.0",
-  "description": "For the terminal: past a context threshold, records a hand-off, then starts a fresh session in the same terminal with /clear and continues the work from the notes",
+  "version": "0.2.0",
+  "description": "For the terminal: past a context threshold, records a hand-off, then starts a fresh session in the same terminal with /clear and continues the work, an active /goal included, from the notes",
   "author": {
     "name": "gunkr-com"
   },
@@ -15,7 +15,7 @@
     "threshold": {
       "type": "number",
       "title": "Threshold (%)",
-      "description": "How full the context window is, in percent, before the hand-off starts. Checked after each turn.",
+      "description": "How full the context window is, in percent, before the hand-off starts. Checked after each turn, and before each tool call in a top-level session.",
       "default": 40
     },
     "retriggerStep": {
