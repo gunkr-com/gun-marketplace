@@ -145,9 +145,8 @@ class ModelKeepTests(unittest.TestCase):
         self.last_turn("gpt-6.3-astra", "persistent")
         self.capture()
         self.wait_for(self.typed)
-        world = self.world()
-        world["screen"] = world["screen"].replace(fake_hc.PLACEHOLDER, "› half a thought")
-        self.write_world(world)
+        with fake_hc.World(self.env["FAKE_HC_WORLD"]) as world:
+            world["screen"] = world["screen"].replace(fake_hc.PLACEHOLDER, "› half a thought")
         self.wait_for(self.finished)
         self.assertFalse(self.state.with_suffix(".received").exists(), self.log())
         self.assertFalse(any(text.startswith("Codex Context Handoff: src") for text in self.sends()))
@@ -160,9 +159,8 @@ class ModelKeepTests(unittest.TestCase):
         self.last_turn("gpt-6.3-astra", "persistent")
         self.capture()
         self.wait_for(self.typed)
-        world = self.world()
-        world["screen"] = world["screen"].replace(fake_hc.PLACEHOLDER, "› " + e2e.WORKER)
-        self.write_world(world)
+        with fake_hc.World(self.env["FAKE_HC_WORLD"]) as world:
+            world["screen"] = world["screen"].replace(fake_hc.PLACEHOLDER, "› " + e2e.WORKER)
         self.wait_for(self.finished)
         self.assertFalse(self.state.with_suffix(".received").exists(), self.log())
         self.assertFalse(any(text.startswith("Codex Context Handoff: src") for text in self.sends()))

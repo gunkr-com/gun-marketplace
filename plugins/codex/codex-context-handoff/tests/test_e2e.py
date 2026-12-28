@@ -7,6 +7,7 @@ that every Herdr call went to the fake).
 import json
 import os
 import shlex
+import signal
 import stat
 import subprocess
 import sys
@@ -23,11 +24,30 @@ NONCE = "c" * 24
 WORKER = '<hc from="t2 reviewer">Review written: notes/review.md. Holding.</hc>'
 
 
+def programs_in(folder):
+    """The processes whose command line names the test's folder: {pid: command}."""
+    listed = subprocess.run(["ps", "-axww", "-o", "pid=,command="], capture_output=True, text=True, check=True).stdout
+    return {int(pid): command for pid, command in (line.split(None, 1) for line in listed.splitlines() if folder in line)}
+
+
+def wait_for_programs(test, folder, seconds=90):
+    """The switch runs detached from the hook that starts it, and goes on writing in the folder after the test has
+    seen what it waits for. So it has to end before the folder is removed; one that does not fails the test."""
+    deadline = time.monotonic() + seconds
+    while left := programs_in(folder):
+        if time.monotonic() > deadline:
+            for pid in left:
+                os.kill(pid, signal.SIGKILL)
+            test.fail(f"still running {seconds} s after the test: {left}\n{test.log()}")
+        time.sleep(0.05)
+
+
 class EndToEndTests(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory(prefix="handoff e2e My Drive ")  # spaces, as in real Drive paths
         self.addCleanup(folder.cleanup)
         self.base = Path(folder.name).resolve()
+        self.addCleanup(wait_for_programs, self, self.base.name)  # runs before the folder's own cleanup
         self.data, self.home, self.work = self.base / "data", self.base / "home", self.base / "work"
         for path in (self.data, self.home, self.work):
             path.mkdir()
@@ -54,9 +74,14 @@ class EndToEndTests(unittest.TestCase):
             os.environ, PATH=f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}", PLUGIN_DATA=str(self.data),
             CODEX_HOME=str(self.home), HC_TERMINAL_ID="t1", CODEX_CONTEXT_HANDOFF="1",
             CODEX_CONTEXT_HANDOFF_GRACE="1", CODEX_HANDOFF_GOALS_DB=str(self.base / "no-goals.sqlite"),
+            PYTHONPATH=str(self.base / "site"),
             FAKE_HC_WORLD=str(self.base / "world.json"),
         )
         self.env.pop("CODEX_CONTEXT_HANDOFF_GOAL", None)
+        # The hooks run as programs of their own; no close command in this machine's login home may ever run.
+        (self.base / "site").mkdir()
+        (self.base / "site" / "sitecustomize.py").write_text(
+            f"import pwd, types\npwd.getpwuid = lambda uid: types.SimpleNamespace(pw_dir={str(self.base / 'person')!r})\n")
         codex = {"address": "t1", "parent": "t0", "state": "live", "cwd": str(self.work), "turn": 5,
                  "status": {"app": "codex", "state": "done"}, "status_ms": 1,
                  "foreground": {"name": "codex", "cwd": str(self.work), "pid": self.pid}}
@@ -64,7 +89,7 @@ class EndToEndTests(unittest.TestCase):
                   "status": {"app": "claude", "state": "done"}, "created_ms": 7, "pid": 77,
                   "foreground": {"name": "claude", "pid": 78}, "labels": {}}
         hook_env = {key: self.env[key] for key in ("PLUGIN_DATA", "HC_TERMINAL_ID", "CODEX_CONTEXT_HANDOFF",
-                                                  "CODEX_HANDOFF_GOALS_DB", "PATH", "FAKE_HC_WORLD", "CODEX_HOME")}
+                                                  "CODEX_HANDOFF_GOALS_DB", "PYTHONPATH", "PATH", "FAKE_HC_WORLD", "CODEX_HOME")}
         self.write_world({
             "terminals": {"t0": {"address": "t0", "parent": None, "state": "live"}, "t1": codex, "t2": worker,
                           "t9": {"address": "t9", "parent": None, "state": "live", "name": "user-session"}},
@@ -81,6 +106,7 @@ class EndToEndTests(unittest.TestCase):
         (self.data / "src" / ".prompt-hook").write_text(f"{self.pid}\n")
 
     def write_world(self, world):
+        """Only before the switch starts; after that see fake_hc.World."""
         Path(self.env["FAKE_HC_WORLD"]).write_text(json.dumps(world))
 
     def world(self):

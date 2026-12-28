@@ -79,10 +79,11 @@ def screen_with(history, text, reply):
 class World:
     """The world file under an exclusive lock. The lock is never held while the real hook runs: the hook
     calls this fake `hc` itself (ls, get), so a `send` reads what it needs, releases the lock, runs the
-    hook, then takes the lock again and applies the result to the world as it is then."""
+    hook, then takes the lock again and applies the result to the world as it is then. A test that changes the
+    world while a switch runs takes the lock too, or one of the two changes is lost."""
 
-    def __init__(self):
-        self.path = Path(os.environ["FAKE_HC_WORLD"])
+    def __init__(self, path=None):
+        self.path = Path(path or os.environ["FAKE_HC_WORLD"])
 
     def __enter__(self):
         self.lock = open(str(self.path) + ".lock", "w")
