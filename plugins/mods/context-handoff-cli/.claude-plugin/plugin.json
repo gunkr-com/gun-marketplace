@@ -1,6 +1,6 @@
 {
   "name": "context-handoff-cli",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "For the terminal: past a context threshold, records a hand-off, then starts a fresh session in the same terminal with /clear and continues the work, an active /goal included, from the notes",
   "author": {
     "name": "gunkr-com"
@@ -9,13 +9,13 @@
     "enabled": {
       "type": "boolean",
       "title": "Automatic hand-off",
-      "description": "Hand off on its own once the context window passes the threshold. Off, /handoff-now still works. /handoff-off and /handoff-on override it for one session.",
+      "description": "Hand off on its own once the context window passes the threshold. Off, /handoff-now still works. /handoff-off and /handoff-on override it for one session. CONTEXT_HANDOFF_CLI=0 in the environment turns it off for one process.",
       "default": true
     },
     "threshold": {
       "type": "number",
       "title": "Threshold (%)",
-      "description": "How full the context window is, in percent, before the hand-off starts. Checked after each turn, and before each tool call in a top-level session.",
+      "description": "How full the context window is, in percent, before the hand-off starts. Checked where a turn ends.",
       "default": 40
     },
     "retriggerStep": {
@@ -23,6 +23,18 @@
       "title": "Retry step (%)",
       "description": "After an interrupted or failed hand-off, try again once the context has grown this many points.",
       "default": 5
+    },
+    "midTurn": {
+      "type": "boolean",
+      "title": "Stop inside a turn",
+      "description": "Also check the threshold before each tool call of a top-level session, and deny calls until the turn ends. Off, a turn always runs to its end first.",
+      "default": false
+    },
+    "grace": {
+      "type": "number",
+      "title": "Seconds before /clear",
+      "description": "How long after the notes are written the fresh session starts, 0 to 60. A message sent in that time runs first and the notes are written again; /handoff-off stops the hand-off.",
+      "default": 10
     },
     "fallback": {
       "type": "string",
@@ -34,8 +46,14 @@
     "closeCommand": {
       "type": "string",
       "title": "Project close skill",
-      "description": "A slash command or skill of the project that records the hand-off, run when the project has it. Otherwise a built-in prompt records PROGRESS.md or HANDOFF.md.",
+      "description": "A slash command or skill of the project that records the hand-off, run when the project has it. Otherwise a built-in prompt records it in the project's own way, or in PROGRESS.md, HANDOFF.md or the notes folder.",
       "default": "session-close"
+    },
+    "notesFolder": {
+      "type": "string",
+      "title": "Notes folder",
+      "description": "A folder outside the project, such as ~/.claude/context-handoff, where each session writes its notes to a file of its own, so sessions in one project do not overwrite each other's. A folder that is there already has to be yours alone (chmod 700), or the project's files are used. A close skill or a procedure in CLAUDE.md still comes first. Empty, the notes go to PROGRESS.md or HANDOFF.md.",
+      "default": ""
     },
     "closePrompt": {
       "type": "string",
@@ -52,7 +70,7 @@
     "endPhrases": {
       "type": "string",
       "title": "Phrases that end the session",
-      "description": "Comma-separated. A message of yours holding every word of one of them, in any order and ignoring case, starts no hand-off when its turn ends: the session is ending. An English word counts only on its own (end, not send). Empty, every turn past the threshold hands off.",
+      "description": "Comma-separated. A message of yours holding every word of one of them, in any order and ignoring case, starts no hand-off when its turn ends: the session is ending. An English word counts only on its own (end, not send). A message that is only 마무리 or \"wrap up\" counts too. Empty, every turn past the threshold hands off.",
       "default": "세션 종료, session 종료, 세션 end, end session"
     }
   }

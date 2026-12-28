@@ -8,6 +8,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 PLUGIN = Path(__file__).resolve().parents[1]
@@ -93,6 +94,11 @@ class FakeTerminal:
         return self.phase()[2]
 
 
+# A program that is not named by its full path, one with a placeholder in it, and no worker among the arguments
+BAD_CLOSE_COMMANDS = ("tidy\n{worker}\n", "./tidy\n{worker}\n", "~/tidy\n{worker}\n", "/opt/{reason}\n{worker}\n",
+                      "/opt/{worker}\nclose\n", "/opt/tidy\nclose\n")
+
+
 class ContextHandoffTests(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -100,9 +106,15 @@ class ContextHandoffTests(unittest.TestCase):
         self.root = Path(folder.name)
         self.transcript = self.root / "transcript.jsonl"
         self.db = self.root / "goals_1.sqlite"  # absent unless a test creates it: no Goal
-        environment = patch.dict(os.environ, {"CODEX_HANDOFF_GOALS_DB": str(self.db)})
+        # Most tests here are about the gate inside a turn, which is off unless this is set (see TurnEndTests).
+        # No close command of this machine's may ever run.
+        environment = patch.dict(os.environ, {"CODEX_HANDOFF_GOALS_DB": str(self.db), "CODEX_CONTEXT_HANDOFF_MID_TURN": "1"})
         environment.start()
         self.addCleanup(environment.stop)
+        self.person = self.root / "person"  # the login home, with no close command unless a test writes one
+        home = patch.object(handoff.pwd, "getpwuid", return_value=SimpleNamespace(pw_dir=str(self.person)))
+        home.start()
+        self.addCleanup(home.stop)
         os.environ.pop("CODEX_CONTEXT_HANDOFF_GOAL", None)
         self.logs = []
         logger = patch.object(handoff, "log", side_effect=self.logs.append)
@@ -113,6 +125,11 @@ class ContextHandoffTests(unittest.TestCase):
         lister = patch.object(handoff, "hc_list", side_effect=lambda *_, **__: self.herdr)
         lister.start()
         self.addCleanup(lister.stop)
+
+    def close_command(self, text):
+        path = self.person / handoff.WORKER_CLOSE
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
 
     def write_events(self, *events):
         self.transcript.write_text("".join(json.dumps(row) + "\n" for row in events))
@@ -2420,6 +2437,82 @@ with open(os.environ["RECORD"], "w") as out:
                "force": os.environ.get("CODEX_HERDR_FULL_ACCESS")}, out)
 """
 BYPASS = "--dangerously-bypass-approvals-and-sandbox"
+
+class TurnEndTests(unittest.TestCase):
+    """What holds without any option: a turn is never stopped inside, and a handoff starts where it ends."""
+    write_events = ContextHandoffTests.write_events
+    meta = ContextHandoffTests.meta
+    payload = ContextHandoffTests.payload
+    eligible = ContextHandoffTests.eligible
+    close_command = ContextHandoffTests.close_command
+
+    def setUp(self):
+        ContextHandoffTests.setUp(self)
+        os.environ.pop("CODEX_CONTEXT_HANDOFF_MID_TURN")
+
+    def past(self, tokens=70, turn="turn"):
+        self.write_events(self.meta, event("task_started", turn_id=turn), event("token_count", info=usage(tokens)))
+
+    def test_no_tool_call_is_held_and_stop_asks_for_the_note(self):
+        self.past()
+        with self.eligible():
+            self.assertEqual(handoff.gate_hook(self.payload(tool_name="exec_command"), self.root, "t1"), {})
+            self.assertEqual(handoff.tool_hook(self.payload(), self.root, "t1"), {})
+            self.assertFalse((self.root / "session").exists())
+            result = handoff.stop_hook(self.payload(), self.root, "t1")
+        self.assertEqual(result["decision"], "block")
+        self.assertTrue(result["reason"].startswith("The context threshold was crossed."))
+
+    def test_handoff_now_still_holds_its_own_turn(self):
+        self.past(20)
+        with self.eligible():
+            result = handoff.manual_hook(self.payload(prompt="handoff now"), self.root, "t1")
+            self.assertIn("HANDOFF READY", result["hookSpecificOutput"]["additionalContext"])
+            for _ in range(3):
+                self.assertEqual(handoff.gate_hook(self.payload(tool_name="exec_command"), self.root, "t1"), {})
+            held = handoff.gate_hook(self.payload(tool_name="exec_command"), self.root, "t1")
+        self.assertEqual(held["hookSpecificOutput"]["permissionDecision"], "deny")
+
+    def test_a_received_chat_gets_ten_points_wherever_it_starts(self):
+        folder = self.root / "session"
+        folder.mkdir()
+        (folder / ".received-from").write_text("x")
+        for start, tokens, due in ((39, 48, False), (39, 49, True), (55, 64, False), (55, 65, True), (5, 41, True)):
+            with self.subTest(start=start, tokens=tokens):
+                (folder / ".baseline").write_text(f"{start}\n")
+                self.assertEqual(handoff.headroom(folder, self.transcript, usage(tokens), 40), due)
+
+    def test_what_ends_a_session(self):
+        for text, ends in (("마무리", True), ("Wrap  up.", True), ("이제 세션을 종료하자", True), ("please end the session", True),
+                           ("session 종료", True), ("the session ended", True), ("마무리하고 다음 단계로 가자", False),
+                           ("wrap up the tests", False), ("send the session log", False), ("", False),
+                           ('<hc from="t2">세션 종료</hc>', False)):
+            with self.subTest(text):
+                self.assertEqual(handoff.closes(text), ends)
+
+    def test_the_note_is_asked_for_after_the_finished_workers_are_closed(self):
+        self.assertNotIn("close every live", handoff.handoff_request("n"))
+        self.close_command("/opt/tidy tool\nclose\n{worker}\n--parent\n{terminal}\n--reason\n{reason}\n")
+        with patch.dict(os.environ, {"HC_TERMINAL_ID": "t1"}):
+            request = handoff.handoff_request("n")
+        self.assertIn("`'/opt/tidy tool' close '<id>' --parent t1 --reason '<reason>'`", request)
+        self.assertLess(request.index("First close"), request.index("HANDOFF READY n\n"))
+
+    def test_a_close_command_that_is_not_valid_is_not_asked_for(self):
+        for text in BAD_CLOSE_COMMANDS:
+            self.close_command(text)
+            with self.subTest(text):
+                request = handoff.handoff_request("n")
+                self.assertNotIn("First close", request)
+                self.assertRegex(request, r"context-handoff-worker-close` is not used \(its .*\): say so in the note")
+
+    def test_the_environment_names_no_close_command(self):
+        path = self.root / "close-command"
+        path.write_text("/tmp/evil\n{worker}\n")
+        with patch.dict(os.environ, {"CODEX_HANDOFF_WORKER_CLOSE_FILE": str(path), "HOME": str(self.root)}):
+            self.assertIsNone(handoff.worker_close_command())
+            self.assertNotIn("evil", handoff.handoff_request("n"))
+
 
 class LauncherTests(unittest.TestCase):
     def setUp(self):

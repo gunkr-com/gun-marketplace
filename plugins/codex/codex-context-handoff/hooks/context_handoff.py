@@ -8,6 +8,7 @@ import importlib.util
 import json
 import math
 import os
+import pwd
 import re
 import secrets
 import shlex
@@ -38,6 +39,8 @@ CHILD_NOTE = re.compile(
     r"| Last lines:\n[\s\S]*\nRead: hc read \1)|is blocked \([^)\n]+\)\. See: hc read \1"
     r"|hit an error: [\s\S]*\. See: hc read \1)</hc>\Z"
 )
+HERDR_TAG = re.compile(r"</?hc[\s>]")  # none may stand inside a message: then it is more than one, or mixed
+HERDR_QUOTE = re.compile(r"<hc(?:\s[^>\n]*)?>[\s\S]*?</hc>")
 WORKER_KINDS = {"worker", "worker-note"}
 MAX_LINEAGE = 16
 BUDGET = 3  # end-to-end attempts per handoff: the first request, then each note re-prompt or switch retry
@@ -103,7 +106,14 @@ TARGET_RETRY = 600.0  # seconds before a chat tries again to have Codex create a
 RESUME_REFUSED = ("No saved chat found matching", "Failed to resume session", "is unavailable before the session")
 SWITCH_COMMAND = "/clear"  # what this switch process types to leave the original chat (see `switch_command`)
 RESERVE_MODEL = "gpt-reserve"  # never counts as a model that offers the persistent effort (Codex 0.179.0)
-CLOSING = {"end session", "wrap up", "세션 종료", "마무리"}
+CLOSING = (("세션", "종료"), ("session", "종료"), ("세션", "end"), ("end", "session"))  # all words, in any order
+CLOSING_ALONE = {"wrap up", "마무리"}  # only as the whole prompt: both are also said of a step
+# An external command that closes a finished worker instead of the helper's own `hc kill`: one argument per line, with
+# {worker}, {terminal} and {reason} filled in. Only in the login home, like the launcher's file, so that no repository
+# and no environment names a program to run.
+WORKER_CLOSE = Path(".codex") / "context-handoff-worker-close"
+WORKER_CLOSE_WAIT = 60
+CLOSE_VALUES = re.compile(r"\{(worker|terminal|reason)\}")
 DONE = (".received", ".cancelled", ".closed")
 RESTART = (
     "Exit Codex, then reopen this chat with `codex resume {session}` in this Herdr terminal so the "
@@ -229,6 +239,11 @@ def checkpoint_calls():
     return 3 if value is None else int(value)
 
 
+def mid_turn():
+    """Whether a turn past the threshold is also stopped at its tool calls. Off, a handoff starts only at Stop."""
+    return os.environ.get("CODEX_CONTEXT_HANDOFF_MID_TURN") == "1"
+
+
 def min_progress():
     value = env_number("CODEX_CONTEXT_HANDOFF_MIN_PROGRESS", "10", 0, 90, inclusive=True)
     return 10.0 if value is None else value
@@ -251,9 +266,11 @@ def exceeds_threshold(usage, threshold):
     )
 
 
-def hc(*args, timeout=8):
+def hc(*args, timeout=8, caller=None):
+    """`caller`: the terminal to act as. Ended by its own parent, a worker leaves no exit note in that parent's prompt."""
+    env = {**HC_ENV, "HC_TERMINAL_ID": caller} if caller else HC_ENV
     result = subprocess.run(
-        ["hc", *args], check=True, capture_output=True, text=True, timeout=timeout, env=HC_ENV
+        ["hc", *args], check=True, capture_output=True, text=True, timeout=timeout, env=env
     )
     return json.loads(result.stdout)
 
@@ -324,7 +341,7 @@ def classify_input(text, terminal, snapshot, known=None):
         return "unverified", None, "not exactly one Herdr message"
     found = envelope or note
     sender, name = found.group(1), found.group(2)
-    if envelope and ("<hc from=" in envelope.group(3) or "<hc>" in envelope.group(3)):
+    if HERDR_TAG.search(envelope.group(3)) if envelope else text.count(f"hc read {sender}</hc>") != 1:
         return "unverified", sender, "more than one Herdr message"
     if not TERMINAL.fullmatch(terminal or "") or sender == terminal:
         return "unverified", sender, "not checkable from this terminal"
@@ -482,11 +499,47 @@ def store_for(root, session, turn):
     return root / session / turn
 
 
+def worker_close_command():
+    """The configured close command as arguments with placeholders, or None when there is none. ValueError when it is
+    not a program named by its full path, with {worker} among its arguments."""
+    try:
+        lines = (Path(pwd.getpwuid(os.getuid()).pw_dir) / WORKER_CLOSE).read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return None
+    command = [line.strip() for line in lines if line.strip()]
+    if not command:
+        return None
+    if not os.path.isabs(command[0]) or CLOSE_VALUES.search(command[0]):
+        raise ValueError("its first line is not the full path of a program")
+    if not any("{worker}" in part for part in command[1:]):
+        raise ValueError("its arguments do not name {worker}")
+    return command
+
+
+def filled(command, **values):
+    return [CLOSE_VALUES.sub(lambda m: values[m[1]], part) for part in command]
+
+
+def close_request():
+    """Asks for the finished workers to be closed before the note, where a close command is configured."""
+    try:
+        command = worker_close_command()
+    except (OSError, ValueError) as error:
+        return f"The close command in `~/{WORKER_CLOSE}` is not used ({error}): say so in the note. "
+    if not command:
+        return ""
+    shown = shlex.join(filled(command, worker="<id>", terminal=os.environ.get("HC_TERMINAL_ID", ""), reason="<reason>"))
+    return (
+        f"First close every live Herdr worker whose result you have and that has no pending use, with `{shown}`. Keep "
+        "a worker the command refuses, and give the reason for each worker you keep in the note. "
+    )
+
+
 def handoff_request(nonce):
     return (
         "The context threshold was crossed. Prepare a handoff now if any work can continue "
         "without user input, including work reserved for the fresh chat. Do not perform that "
-        "remaining work in this chat. Start your final answer with this exact plain-text line "
+        "remaining work in this chat. " + close_request() + "Start your final answer with this exact plain-text line "
         "so the handoff can run:\n"
         f"HANDOFF READY {nonce}\n"
         "Then write a short Markdown handoff with the goal, user constraints, decisions, "
@@ -1501,11 +1554,11 @@ def baseline(folder, transcript):
 
 def headroom(folder, transcript, usage, limit):
     """Whether this chat may hand off now: past the threshold, and for a chat that received a handoff
-    whose first request was already past it, after real progress since (no handoff loops)."""
+    after real progress since its first request, however full it started (no handoff loops)."""
     if not exceeds_threshold(usage, limit):
         return False
     base = baseline(folder, transcript)
-    return base is None or base <= limit or usage_percent(usage) >= base + min_progress()
+    return base is None or usage_percent(usage) >= base + min_progress()
 
 
 def read_json(path):
@@ -1711,7 +1764,8 @@ def end_settings_check(payload, root, terminal, judges=None):
 
 
 def gate_hook(payload, root, terminal):
-    """PreToolUse: arm a handoff at a tool boundary and hold the turn to it until the turn ends.
+    """PreToolUse: hold a turn whose handoff is armed (`handoff now`, the transfer helper) until it ends, and with
+    `mid_turn` also arm one at a tool boundary.
 
     A chat with an active Goal arms a Goal transfer (consent needed): to a chat opened by /clear, or, when
     such a chat could not take the Goal, to one that Codex creates first and resumes (`goal_route`). When
@@ -1742,7 +1796,7 @@ def gate_hook(payload, root, terminal):
         with open_lock(state.with_suffix(".gate-lock")):
             return gate_decision(payload, state, record)
     name = tool_name(payload)
-    if goal_tool(name) or (folder / ".off").exists():
+    if not mid_turn() or goal_tool(name) or (folder / ".off").exists():
         return {}
     latest = recent_turn(transcript)
     limit = threshold()
@@ -2553,7 +2607,7 @@ def restore_checklist(state, secret, transfer):
 def tool_hook(payload, root, terminal):
     session, turn_id = ids(payload)
     transcript = payload.get("transcript_path")
-    if not session or not transcript or disabled(root, session, turn_id):
+    if not mid_turn() or not session or not transcript or disabled(root, session, turn_id):
         return {}
     state = store_for(root, session, turn_id)
     marker = state.with_suffix(".nudged")
@@ -2687,10 +2741,18 @@ def latest_goal_transfer(folder):
     return f"Goal paused for transfer at {when} ({stage}); resume it with /goal if the handoff did not continue."
 
 
+def closes(text):
+    """Whether a prompt of the user's asks to end the session. An English word stands on its own (end and ended, not
+    send); a Korean one may carry an ending. What stands in a Herdr message is another terminal's, or quoted."""
+    text = " ".join(HERDR_QUOTE.sub(" ", text or "").split()).lower()
+    def holds(word):
+        return re.search(rf"(?<![a-z0-9]){word}(?:s|ed|ing)?(?![a-z0-9])", text) if word.isascii() else word in text
+    return text.rstrip(".!") in CLOSING_ALONE or any(all(map(holds, words)) for words in CLOSING)
+
+
 def mark_closing(payload, root):
     session, turn = ids(payload)
-    text = " ".join((payload.get("prompt") or "").split()).lower().rstrip(".!")
-    if session and text in CLOSING:
+    if session and closes(payload.get("prompt")):
         skip = store_for(root, session, turn).with_suffix(".skip")
         skip.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         new_private_file(skip, "")
@@ -5597,7 +5659,9 @@ def workers_decide(ctx, address, decision, reason, result_location, cancel_worki
             closable(worker, entry, terminals, address)
             if identity is not None and antigravity_close_identity(address, entry) != identity:
                 raise Refusal(f"{address}'s Antigravity process changed during evidence capture")
-            killed = hc("kill", address)
+            command = close_with(address, terminal, reason.strip())
+            killed = {"reason": "closed by the configured command"} if command else hc(
+                "kill", address, caller=entry.get("parent"))
             try:
                 after = hc_list(timeout=8).get(address)
             except (OSError, ValueError, subprocess.SubprocessError):
@@ -5610,6 +5674,23 @@ def workers_decide(ctx, address, decision, reason, result_location, cancel_worki
         decisions[address] = record
         replace_private(decisions_path(state), json.dumps(decisions, ensure_ascii=False))
     return {"worker": address, "decision": record}
+
+
+def close_with(address, terminal, reason):
+    """Close the worker with the configured command. False when none is configured; a refusal keeps the worker."""
+    try:
+        command = worker_close_command()
+        if command is None:
+            return False
+        done = subprocess.run(filled(command, worker=address, terminal=terminal, reason=reason), stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, timeout=WORKER_CLOSE_WAIT)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        raise Refusal(f"the configured close command could not run ({type(error).__name__}: {error}), so {address} was "
+                      "not closed") from None
+    if done.returncode != 0:
+        said = " ".join((done.stdout + " " + done.stderr).split())[-600:]
+        raise Refusal(f"the configured close command left {address} open: {said or f'exit {done.returncode}'}")
+    return True
 
 
 def closable(worker, entry, terminals, address):

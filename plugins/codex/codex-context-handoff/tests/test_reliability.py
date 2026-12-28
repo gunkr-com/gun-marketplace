@@ -96,6 +96,7 @@ class Base(unittest.TestCase):
     payload = shared["payload"]
     eligible = shared["eligible"]
     control = shared["control"]
+    close_command = shared["close_command"]
 
 
 class ClassifierTests(Base):
@@ -128,6 +129,16 @@ class ClassifierTests(Base):
         for name, (text, kind) in cases.items():
             with self.subTest(name):
                 self.assertEqual(self.classify(text)[0], kind)
+
+    def test_the_table_the_claude_code_plugin_runs_too(self):
+        source = (Path(__file__).parent / "herdr-messages.js").read_text(encoding="utf-8")
+        table = json.loads(source.removeprefix("export default "))
+        herdr = world(*(terminal(address, entry["parent"], state=entry["state"], name=entry["name"])
+                        for address, entry in table["terminals"].items()))
+        for case in table["cases"]:
+            with self.subTest(case["why"]):
+                self.assertEqual(self.classify(case["text"], herdr=herdr, me=table["terminal"])[0], case["kind"])
+                self.assertEqual(handoff.closes(case["text"]), case.get("ends", False))
 
     def test_a_named_envelope_needs_the_exact_name(self):
         nameless = world(terminal("t1a", None), terminal("t2c", "t1a"))
@@ -466,7 +477,7 @@ class SwitchTests(Base):
             return {"decision": "block", "reason": held}
         return handoff.prompt_hook(payload, self.root, "t1")
 
-    def fake_hc(self, *args, timeout=8):
+    def fake_hc(self, *args, timeout=8, caller=None):
         if args[0] == "keys":
             self.keys.append(self.clock.now)
             if self.on_keys:
@@ -886,10 +897,11 @@ class WorkerReviewTests(Base):
         self.killed = []
         self.state.with_suffix(".md").write_text("note\n")
 
-    def fake_hc(self, *args, timeout=8):
+    def fake_hc(self, *args, timeout=8, caller=None):
         if args[0] == "read":
             return {"complete": True, "text": f"screen of {args[-1]}\nresult: ok\n"}
         if args[0] == "kill":
+            self.assertEqual(caller, self.herdr[args[-1]]["parent"])  # so no exit note is typed into the parent
             self.killed.append(args[-1])
             self.herdr[args[-1]] = dict(self.herdr[args[-1]], state="finished")
             return dict(self.herdr[args[-1]], reason="killed")
@@ -956,6 +968,29 @@ class WorkerReviewTests(Base):
         self.assertEqual(decide("t5", "close", "finished", "its log")["decision"]["outcome"], "already-finished")
         self.assertEqual(self.killed, ["t4", "t3"])
 
+    def test_a_configured_command_closes_in_place_of_the_helper(self):
+        self.capture()
+        self.call(handoff.workers_inspect)
+        tool, log = self.root / "tidy", self.root / "tidy.log"
+        tool.write_text(f"""#!/bin/sh
+printf '%s|' "$@" >> '{log}'
+[ "$2" = t2 ] && {{ echo '{{"left_open": "a draft"}}'; exit 3; }}
+exit 0
+""")
+        tool.chmod(0o755)
+        command = f"{tool}\nclose\n{{worker}}\n--parent\n{{terminal}}\n--reason\n{{reason}}\n"
+        for text, said in ((command, "left t2 open: .*a draft"), ("/nowhere/tool\n{worker}\n", "could not run"),
+                           *((text, "could not run .*ValueError") for text in test_context_handoff.BAD_CLOSE_COMMANDS)):
+            self.close_command(text)
+            with self.subTest(text), self.assertRaisesRegex(handoff.Refusal, said):
+                self.call(handoff.workers_decide, "t2", "close", "read {worker}", "r", False)
+        self.assertNotIn("t2", handoff.read_json(handoff.decisions_path(self.state)) or {})
+        self.close_command(command)
+        result = self.call(handoff.workers_decide, "t4", "close", "read", "r", False)
+        self.assertEqual(result["decision"]["outcome"], "close-unconfirmed")  # it said yes, and Herdr shows it live
+        self.assertEqual(log.read_text(), "close|t2|--parent|t1|--reason|read {worker}|close|t4|--parent|t1|--reason|read|")
+        self.assertEqual(self.killed, [])
+
     def test_close_refuses_a_worker_that_changed(self):
         self.capture()
         self.call(handoff.workers_inspect)
@@ -964,10 +999,10 @@ class WorkerReviewTests(Base):
             self.call(handoff.workers_decide, "t2", "close", "obsolete", "r", False)
         self.herdr["t2"] = dict(self.herdr["t2"], pid=20)
         original = self.fake_hc
-        def busy_while_read(*args, timeout=8):
+        def busy_while_read(*args, timeout=8, caller=None):
             if args[0] == "read":
                 self.herdr["t2"] = dict(self.herdr["t2"], status={"state": "working"})
-            return original(*args, timeout=timeout)
+            return original(*args, timeout=timeout, caller=caller)
         with patch.object(handoff, "hc", side_effect=busy_while_read):
             with self.assertRaisesRegex(handoff.Refusal, "changed from done to working"):
                 handoff.workers_decide(self.ctx, "t2", "close", "obsolete", "r", False)
@@ -978,11 +1013,11 @@ class WorkerReviewTests(Base):
         with self.assertRaisesRegex(handoff.Refusal, "run `codex context-handoff workers` first"):
             self.call(handoff.workers_decide, "t2", "close", "obsolete", "r", False)
         self.call(handoff.workers_inspect)
-        def stubborn(*args, timeout=8):
+        def stubborn(*args, timeout=8, caller=None):
             if args[0] == "kill":
                 self.killed.append(args[-1])
                 return {"state": "live"}
-            return self.fake_hc(*args, timeout=timeout)
+            return self.fake_hc(*args, timeout=timeout, caller=caller)
         with patch.object(handoff, "hc", side_effect=stubborn):
             result = handoff.workers_decide(self.ctx, "t2", "close", "obsolete", "r", False)
         self.assertEqual(result["decision"]["outcome"], "close-unconfirmed")
@@ -1113,7 +1148,7 @@ class CoreReviewTests(SwitchTests):
         self.state.with_suffix(".closed").write_text("x\n")
         handoff.disarm_guard(self.state, self.record)
         calls = []
-        def fake(*args, timeout=8):
+        def fake(*args, timeout=8, caller=None):
             calls.append(args)
             return {"started": False}
         with patch.object(handoff.time, "monotonic", self.clock.monotonic), \
@@ -1155,13 +1190,13 @@ class CoreReviewTests(SwitchTests):
     def test_h2_an_os_error_from_the_continuation_send_is_reconciled_not_left_sending(self):
         calls = []
         original = self.fake_hc
-        def fake(*args, timeout=8):
+        def fake(*args, timeout=8, caller=None):
             if args[0] == "send" and args[-1].startswith("Codex Context Handoff:"):
                 calls.append(1)
                 if len(calls) == 1:
                     raise OSError("socket closed")
-                return original(*args, timeout=timeout)
-            return original(*args, timeout=timeout)
+                return original(*args, timeout=timeout, caller=caller)
+            return original(*args, timeout=timeout, caller=caller)
         self.on_send = None
         self.fake_hc = fake
         self.run_switch()
@@ -1458,10 +1493,10 @@ class FreshRolloutTests(PostClearStartupTests):
         self.on_keys = keys
         sent_at = []
         original = self.fake_hc
-        def fake(*args, timeout=8):
+        def fake(*args, timeout=8, caller=None):
             if args[0] == "send" and args[-1].startswith("Codex Context Handoff:"):
                 sent_at.append(self.clock.now - self.cleared_at)
-            return original(*args, timeout=timeout)
+            return original(*args, timeout=timeout, caller=caller)
         self.fake_hc = fake
         self.run_switch()
         self.assertEqual(self.state.with_suffix(".received").read_text(), "fresh\n")
@@ -2159,10 +2194,10 @@ class CoreReviewWorkerTests(WorkerReviewTests):
     def test_m4_an_incomplete_read_never_authorizes_a_close(self):
         self.capture()
         original = self.fake_hc
-        def partial(*args, timeout=8):
+        def partial(*args, timeout=8, caller=None):
             if args[0] == "read":
                 return {"complete": False, "text": ""}
-            return original(*args, timeout=timeout)
+            return original(*args, timeout=timeout, caller=caller)
         with patch.object(handoff, "hc", side_effect=partial):
             handoff.workers_inspect(self.ctx)
             with self.assertRaisesRegex(handoff.Refusal, "run `codex context-handoff workers` first"):
@@ -2176,11 +2211,11 @@ class CoreReviewWorkerTests(WorkerReviewTests):
     def test_a_running_worker_is_reviewed_from_its_screen_and_kept_without_waiting(self):
         # Herdr: `hc read --lines 400` of a working agent is incomplete, `--lines 0` (screen) is complete.
         original = self.fake_hc
-        def live_reads(*args, timeout=8):
+        def live_reads(*args, timeout=8, caller=None):
             if args[0] == "read" and args[-1] in {"t3", "t4"}:
                 screen_only = args[args.index("--lines") + 1] == "0"
                 return {"complete": screen_only, "text": f"{args[-1]} working screen"}
-            return original(*args, timeout=timeout)
+            return original(*args, timeout=timeout, caller=caller)
         self.capture()
         with patch.object(handoff, "hc", side_effect=live_reads):
             result = handoff.workers_inspect(self.ctx)
@@ -2205,12 +2240,12 @@ class CoreReviewWorkerTests(WorkerReviewTests):
     def test_a_refused_close_issues_no_kill_and_keep_completes_the_review(self):
         # t2 is done, but Herdr reads only its screen completely: the review has evidence, a close does not.
         original, calls = self.fake_hc, []
-        def screen_only(*args, timeout=8):
+        def screen_only(*args, timeout=8, caller=None):
             calls.append(args[0])
             if args[0] == "read":
                 screen = args[args.index("--lines") + 1] == "0"
                 return {"complete": screen, "text": f"{args[-1]} screen" if screen else ""}
-            return original(*args, timeout=timeout)
+            return original(*args, timeout=timeout, caller=caller)
         self.capture()
         with patch.object(handoff, "hc", side_effect=screen_only):
             evidence = {row["address"]: row["evidence"] for row in handoff.workers_inspect(self.ctx)["workers"]
@@ -2241,13 +2276,13 @@ class CoreReviewWorkerTests(WorkerReviewTests):
                       status={"app": "antigravity", "state": "done"})
         gets = []
 
-        def screen_only(*args, timeout=8):
+        def screen_only(*args, timeout=8, caller=None):
             if args[0] == "get":
                 gets.append(args[-1])
                 return detail
             if args[0] == "read":
                 return {"complete": args[3] == "0", "text": "Completed review."}
-            return self.fake_hc(*args, timeout=timeout)
+            return self.fake_hc(*args, timeout=timeout, caller=caller)
 
         with patch.object(handoff, "hc", side_effect=screen_only):
             with self.assertRaisesRegex(handoff.Refusal, "incomplete read"):
@@ -2276,13 +2311,13 @@ class CoreReviewWorkerTests(WorkerReviewTests):
                       status={"app": "antigravity", "state": "done"})
         gets = []
 
-        def screen_only(*args, timeout=8):
+        def screen_only(*args, timeout=8, caller=None):
             if args[0] == "get":
                 gets.append(args[-1])
                 return detail if len(gets) % 2 else dict(detail, status_ms=gets and len(gets))
             if args[0] == "read":
                 return {"complete": args[3] == "0", "text": "Completed review."}
-            return self.fake_hc(*args, timeout=timeout)
+            return self.fake_hc(*args, timeout=timeout, caller=caller)
 
         with patch.object(handoff, "hc", side_effect=screen_only):
             # Without a nonempty absolute result file the strict history read still decides.
