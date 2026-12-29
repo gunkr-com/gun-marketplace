@@ -1,5 +1,7 @@
 # Codex Context Handoff
 
+**English** · [한국어](README.ko.md)
+
 When an opted-in Codex CLI chat crosses 40% of its effective context window, the plugin checks for work that can continue. It records a handoff and opens a fresh chat in the same Herdr terminal. The current worktree and the terminal's existing Herdr child workers stay available, and the fresh chat confirms that it read the note and reviewed those workers (0.6.0).
 
 ## Install and enable
@@ -14,6 +16,15 @@ codex plugin add codex-context-handoff@gun-marketplace
 Open a new Codex CLI session. Review the plugin's `Stop`, `PreToolUse`, `PostToolUse`, and `UserPromptSubmit` hooks in `/hooks` before trusting them. A plugin update that changes the hooks must be trusted again; 0.4.0 adds `PreToolUse`, and until it is trusted the tool-call gate below does not run. Trust 0.8.0 again after updating.
 
 Install changes as a new plugin version and trust its hooks again. Do not edit the installed copy under `~/.codex/plugins/cache/`: Codex then treats the plugin as changed ("hook approval required") and skips its hooks until they are trusted again, so a handoff can lose its note silently (its `Stop` hook never runs). A chat keeps the hooks it loaded at start; new behavior applies to chats started (or resumed) after the update is installed and trusted.
+
+To update:
+
+```bash
+codex plugin marketplace upgrade gun-marketplace
+codex plugin add codex-context-handoff@gun-marketplace
+```
+
+Recent changes are in the [changelog](../../../CHANGELOG.md).
 
 ## Start Codex through the launcher
 
