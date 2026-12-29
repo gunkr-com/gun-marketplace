@@ -54,9 +54,13 @@ codex plugin marketplace add gunkr-com/gun-marketplace
 codex plugin add codex-context-handoff@gun-marketplace
 ```
 
-See the [setup guide](plugins/codex/codex-context-handoff/README.md) for hook review, the `codex` launcher that opts a Herdr terminal in, and the per-chat `handoff off|on|status` prompts.
+See the [setup guide](plugins/codex/codex-context-handoff/README.md) (also [in Korean](plugins/codex/codex-context-handoff/README.ko.md)) for hook review, the `codex` launcher that opts a Herdr terminal in, and the per-chat `handoff off|on|status` prompts.
 
 [herdr-usage](plugins/herdr/herdr-usage), [herdr-files](plugins/herdr/herdr-files) and [herdr-questions](plugins/herdr/herdr-questions) are in both catalogs. In Codex, install one with `codex plugin add herdr-usage@gun-marketplace` (or `herdr-files@gun-marketplace`, `herdr-questions@gun-marketplace`), then ask Codex to install it.
+
+### Recent changes
+
+The [changelog](CHANGELOG.md) lists selected, user-visible changes in recent versions of Codex Context Handoff and herdr-usage, in English and Korean. It does not cover the other plugins.
 
 ### Moving from claude-mod-repo
 
@@ -128,9 +132,13 @@ codex plugin marketplace add gunkr-com/gun-marketplace
 codex plugin add codex-context-handoff@gun-marketplace
 ```
 
-훅 검토, Herdr 터미널에서 자동으로 활성화하는 `codex` 런처, 대화별 `handoff off|on|status` 명령은 [설정 가이드](plugins/codex/codex-context-handoff/README.md)를 참고하세요.
+훅 검토, Herdr 터미널에서 자동으로 활성화하는 `codex` 런처, 대화별 `handoff off|on|status` 명령은 [한국어 설정 가이드](plugins/codex/codex-context-handoff/README.ko.md)를 참고하세요. 세부 동작은 [영어 문서](plugins/codex/codex-context-handoff/README.md)에 있습니다.
 
 [herdr-usage](plugins/herdr/herdr-usage), [herdr-files](plugins/herdr/herdr-files), [herdr-questions](plugins/herdr/herdr-questions)는 두 카탈로그에 모두 있습니다. Codex에서는 `codex plugin add herdr-usage@gun-marketplace`(또는 `herdr-files@gun-marketplace`, `herdr-questions@gun-marketplace`)로 설치한 뒤 Codex에게 설치를 요청합니다.
+
+### 최근 변경 사항
+
+[변경 이력](CHANGELOG.md)에 Codex Context Handoff와 herdr-usage 두 플러그인의 최근 버전에서 사용자가 체감할 변경을 골라 영어와 한국어로 정리했습니다. 다른 플러그인은 다루지 않습니다.
 
 ### claude-mod-repo에서 옮기기
 

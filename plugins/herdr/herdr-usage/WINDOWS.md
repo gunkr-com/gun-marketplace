@@ -1,5 +1,7 @@
 # Windows support
 
+**English** · [한국어](WINDOWS.ko.md)
+
 Run the same installer with Node.js 22 or newer after opening Herdr once:
 
 ```powershell
@@ -66,10 +68,11 @@ statusLines are preserved.
 ## Validation
 
 ```powershell
-node --test test/parse.test.mjs test/windows.test.mjs test/claude.test.mjs test/agy.test.mjs test/account-source.test.mjs
+node --test test/parse.test.mjs test/windows.test.mjs test/claude.test.mjs test/agy.test.mjs test/account-source.test.mjs test/i18n.test.mjs test/poll-interval.test.mjs
 ```
 
-CI runs the synthetic parsers and native-wrapper tests on Windows. The additional
+CI runs the synthetic parser, display-language, poll-interval and native-wrapper
+tests on Windows. The additional
 isolated install/update/restore integration test runs when `herdr-app` is
 installed, and checks both staged mods. Paths include spaces, Unicode and an
 apostrophe. Original command bytes, exit status, capture and restoration are
